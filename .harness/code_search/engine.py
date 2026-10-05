@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import errno
 import hashlib
 import io
 import json
@@ -381,13 +382,46 @@ def branch_identity(project_id: str, repo_root: Path, *, repo_name: str = "defau
     )
 
 
+INDEX_LOCK_TIMEOUT_SECONDS = 30.0
+
+
+class CodeIndexLockTimeout(TimeoutError):
+    """The project index is still owned by another writer after a bounded wait."""
+
+    def __init__(self, lock_path: Path, timeout_seconds: float):
+        self.lock_path = str(lock_path)
+        self.timeout_seconds = timeout_seconds
+        self.index_failure = {
+            "phase": "index_lock",
+            "lock_path": self.lock_path,
+            "timeout_seconds": timeout_seconds,
+        }
+        super().__init__(
+            f"timed out after {timeout_seconds:g}s waiting for code index lock: {lock_path}"
+        )
+
+
 @contextmanager
-def _index_lock(project_dir: Path):
+def _index_lock(project_dir: Path, *, timeout_seconds: float = INDEX_LOCK_TIMEOUT_SECONDS):
+    timeout_seconds = float(timeout_seconds)
+    if not 0 <= timeout_seconds < float("inf"):
+        raise ValueError("code index lock timeout must be finite and non-negative")
     lock_path = project_dir / "index" / "code-index.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+", encoding="utf-8") as handle:
         if fcntl is not None:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            deadline = time.monotonic() + timeout_seconds
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in {errno.EACCES, errno.EAGAIN}:
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise CodeIndexLockTimeout(lock_path, timeout_seconds) from None
+                    time.sleep(min(0.05, remaining))
         try:
             yield
         finally:
@@ -3617,6 +3651,7 @@ def search_project_code(
     strict_backends: bool = False,
     max_chars: int = 0,
     ensure_index: bool = True,
+    passive_reuse: bool = False,
     repo: str = "",
     source: str = "",
     diagnostic_targets: list[str] | None = None,
@@ -3668,21 +3703,28 @@ def search_project_code(
                 "freshness": readiness,
             }
     else:
-        # Cross-project and other explicit no-refresh callers require a proven
-        # freshness decision even for non-Git/dirty fixtures, so retain the
-        # full deterministic status check on that less latency-sensitive path.
-        existing_status = index_status(
-            paths, project_id, deep_verify=True, verify_qdrant=False, repo=repo, source=source
-        )
+        # Interactive callers must never parse or wait for the index writer.
+        # Clean proven snapshots can be reused directly. Dirty/non-Git sources
+        # still need exact verification: treating every passive miss as stale
+        # would schedule another refresh even immediately after a successful one.
+        if passive_reuse and readiness.get("lexical_current"):
+            existing_status = {"status": "current", "freshness": readiness}
+        elif readiness.get("status") in {"not_indexed", "not_found", "rejected", "invalid_repo_root"}:
+            existing_status = {**readiness, "freshness": {"lexical_current": False}}
+        else:
+            existing_status = index_status(
+                paths, project_id, deep_verify=True, verify_qdrant=False, repo=repo, source=source
+            )
         freshness = existing_status.get("freshness") or {}
-        if existing_status.get("status") in {"not_found", "not_indexed", "stale"}:
+        if freshness.get("lexical_current") is not True:
             return {
-                "status": existing_status.get("status"),
+                "status": existing_status.get("status") or "unknown",
                 "project_id": project_id,
                 "query": query,
-                "reason": "existing active-branch code index is unavailable or stale; set refresh_stale=true to rebuild it",
+                "reason": existing_status.get("reason") or "existing structural index freshness is unavailable; refresh missing or stale state before searching",
                 "routing": route,
                 "index_status": existing_status,
+                "index_refresh_required": existing_status.get("status") in {"not_indexed", "stale"},
             }
         readiness = {
             **readiness,

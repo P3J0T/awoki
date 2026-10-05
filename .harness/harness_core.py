@@ -2931,6 +2931,46 @@ def _capture_code_search_evidence(
     return enriched
 
 
+def _defer_code_search_refresh(
+    paths: HarnessPaths,
+    project_id: str,
+    result: dict[str, Any],
+    *,
+    repo: str = "",
+    source_id: str = "",
+) -> dict[str, Any]:
+    """Start/adopt existing local indexing only for a proven readiness miss."""
+    if result.get("index_refresh_required") is not True:
+        return result
+    resolved = project_workspace.resolve_project_source(
+        paths.root, project_id, source_id, repo_id=repo
+    )
+    if resolved.get("status") != "ok":
+        return result
+    if str(resolved.get("source_type") or "git") == "git":
+        repo, source_id = str(resolved.get("repo_id") or resolved.get("source_id") or ""), ""
+    else:
+        repo, source_id = "", str(resolved.get("source_id") or "")
+    refresh = code_index_jobs.start(paths.root, project_id, repo=repo, source_id=source_id, force=False)
+    started = refresh.get("status") in {"started", "already_running"}
+    job_id = str((refresh.get("job") or {}).get("job_id") or "")
+    return {
+        **result,
+        "status": "refresh_started" if refresh.get("status") == "started" else refresh.get("status", "unknown"),
+        "reason": (
+            "the structural index needs a local background refresh; search has not run. "
+            "Check the returned job when a later requested action needs fresh state, then repeat the search. "
+            "Do not interpret this response as no matches or autonomously poll."
+        ) if started else str(refresh.get("reason") or "local index refresh could not start"),
+        "search_performed": False,
+        "refresh": refresh,
+        "recommended_action": {
+            "tool": "code_index_refresh_status",
+            "arguments": {"name": project_id, "job_id": job_id},
+        } if job_id else None,
+    }
+
+
 def codebase_search(
     query: str,
     *,
@@ -2952,6 +2992,7 @@ def codebase_search(
     capture_evidence: bool = False,
     acceptance_run_id: str = "",
     session_id: str = "",
+    defer_index_refresh: bool = False,
     paths: HarnessPaths | None = None,
 ) -> dict[str, Any]:
     """Search eligible registered evidence sources through Awoki's structural index.
@@ -2968,6 +3009,9 @@ def codebase_search(
     deep diagnostic trace when one exists, is persisted as a content-addressed
     project-local non-RAG evidence artifact and returned by stable ``evidence_ref``.
     Project continuity and general RAG are never mixed into repository results.
+    MCP callers set ``defer_index_refresh`` so missing/stale indexes are built by
+    the existing background worker. The local Python API retains explicit
+    synchronous indexing compatibility by default.
     """
     paths = paths or HarnessPaths.from_env()
     ensure_dirs(paths)
@@ -3041,8 +3085,10 @@ def codebase_search(
             use_fts=use_fts, use_qdrant=use_qdrant, use_reranker=use_reranker,
             result_focus=result_focus, structural_promotion=structural_promotion,
             strict_backends=strict_backends, max_chars=max_chars, repo=repo, source=source_id,
-            diagnostic_targets=diagnostic_targets,
+            diagnostic_targets=diagnostic_targets, ensure_index=not defer_index_refresh,
+            passive_reuse=defer_index_refresh,
         )
+        result = _defer_code_search_refresh(paths, project_id, result, repo=repo, source_id=source_id)
         result = _finalize_code_diagnostics(paths, project_id, query, result)
         if capture_evidence:
             result = _capture_code_search_evidence(
@@ -3063,12 +3109,15 @@ def codebase_search(
                 use_fts=use_fts, use_qdrant=use_qdrant, use_reranker=use_reranker,
                 result_focus=result_focus, structural_promotion=structural_promotion,
                 strict_backends=strict_backends, max_chars=max_chars, repo=rid,
-                diagnostic_targets=diagnostic_targets,
+                diagnostic_targets=diagnostic_targets, ensure_index=not defer_index_refresh,
+                passive_reuse=defer_index_refresh,
             )
+            result = _defer_code_search_refresh(paths, project_id, result, repo=rid)
             result = _finalize_code_diagnostics(paths, project_id, query, result)
             per_repo.append({
                 "repo_id": rid,
                 "status": result.get("status"),
+                **{key: result[key] for key in ("reason", "refresh", "recommended_action", "search_performed") if key in result},
                 "branch": result.get("scope") or result.get("branch"),
                 "routing": result.get("routing"),
                 "retrieval": (result.get("details") or {}).get("retrieval"),
@@ -3098,14 +3147,17 @@ def codebase_search(
             use_fts=use_fts, use_qdrant=use_qdrant, use_reranker=use_reranker,
             result_focus=result_focus, structural_promotion=structural_promotion,
             strict_backends=strict_backends, max_chars=max_chars, source=sid,
-            diagnostic_targets=diagnostic_targets,
+            diagnostic_targets=diagnostic_targets, ensure_index=not defer_index_refresh,
+            passive_reuse=defer_index_refresh,
         )
+        result = _defer_code_search_refresh(paths, project_id, result, source_id=sid)
         result = _finalize_code_diagnostics(paths, project_id, query, result)
         per_source.append({
             "source_id": sid,
             "source_type": row.get("source_type"),
             "repo_id": row.get("repo_id"),
             "status": result.get("status"),
+            **{key: result[key] for key in ("reason", "refresh", "recommended_action", "search_performed") if key in result},
             "revision": result.get("scope") or result.get("branch"),
             "routing": result.get("routing"),
             "retrieval": (result.get("details") or {}).get("retrieval"),

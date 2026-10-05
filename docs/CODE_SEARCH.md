@@ -42,6 +42,26 @@ instead of selecting a checkout arbitrarily.
 
 ### Investigating indexing constraint failures
 
+Interactive MCP `codebase_search` does not build an index inside the search
+request. A missing or confirmed stale structural snapshot starts or adopts an
+existing local `code_index_refresh` job and returns its ID and next action. Such
+a response means search has not run; it is not evidence of zero matches. In a
+multi-source search, available hits remain visible with `partial` status and
+per-source job details for unfinished scopes. Background structural refresh never
+implicitly uploads source for embedding.
+
+Current clean snapshots retain the existing fast reuse path. Dirty Git and
+non-Git sources still need source-identity verification before reuse; a passive
+freshness miss alone does not trigger repeated refresh jobs. Explicit local Python
+indexing remains available for maintenance and compatibility. Index writers wait
+at most 30 seconds for the project index lock, then report a lock-timeout failure
+without deleting the lock or taking over another writer's work. A failed worker
+needs a deliberate retry once the competing work has finished.
+
+These controls remove inline parsing and indefinite index-lock waits from normal
+MCP search. Source verification, SQLite contention, sequential repository searches
+and remote retrieval can still add latency; this is not a total request deadline.
+
 The current extraction profile (`awoki-symbol-extraction-v6`) identifies
 Tree-sitter declarations by exact byte span and node type as well as name/content.
 Distinct declarations on the same line therefore no longer share symbol/chunk

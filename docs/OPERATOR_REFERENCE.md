@@ -544,7 +544,14 @@ bounded file/parser/current-path progress through `code_index_refresh_status`, a
 can be cancelled explicitly with `code_index_refresh_cancel`; it performs no remote
 embedding or Qdrant writes. `refresh_index=true` on MCP `codebase_search` is a
 compatibility trigger for the same detached job rather than a synchronous full-repo
-parse, so a large forced reindex cannot consume the OpenCode MCP request deadline.
+parse. Ordinary MCP searches also defer missing or confirmed stale structural
+snapshots to this worker, preserving its job ID in single- and multi-source
+responses. Search has not run for those pending scopes; the response is not an
+empty-match result. Existing dirty snapshots are verified before reuse rather
+than repeatedly queued for refresh. Index-lock acquisition has a 30-second limit;
+contention failures preserve the lock and are reported by the worker. Source
+verification and remote retrieval still have their own costs, so these controls
+do not establish a total MCP request deadline.
 If semantic vectors are missing or stale after structural refresh, direct
 `code_vector_refresh_start` remains available as an explicit low-level action, but
 normal prime/warm workflows should use `repository_prepare_start`. The parent readiness

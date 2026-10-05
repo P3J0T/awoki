@@ -1202,6 +1202,10 @@ def codebase_search(
     Normal ``peek``/``context`` views omit ranking telemetry and repeated stage
     candidates AFTER evidence capture, without changing hits, source/graph identity,
     warnings or backend state. ``view=full`` retains the detailed response.
+    A missing or stale structural index starts/adopts a local background refresh
+    instead of parsing in this request. Use the returned job/next action; this
+    response is not evidence of no matches. Existing dirty sources are verified
+    before reuse. No remote embedding is started by a structural refresh.
     """
     result = core_codebase_search(
         query=query,
@@ -1222,6 +1226,7 @@ def codebase_search(
         diagnostic_targets=diagnostic_targets,
         capture_evidence=capture_evidence, acceptance_run_id=acceptance_run_id,
         session_id=session_id,
+        defer_index_refresh=True,
     )
     return compact_search_response(result, view=view)
 
