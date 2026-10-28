@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+COMPOSE_CMD="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/awoki-compose"
+
 ROOT="${AWOKI_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 COMPOSE_FILE="${AWOKI_OPENCODE_COMPOSE_FILE:-$ROOT/docker-compose.opencode.yml}"
 SSH_DIR="$ROOT/.ssh-container"
@@ -93,7 +95,7 @@ public_lines="$(grep -cve '^[[:space:]]*$' "$PUBLIC_KEY" || true)"
 [[ "$derived_normalized" == "$public_normalized" ]] || fail "host SSH public key does not match the private key; rerun ./init-awoki.sh after resolving the key files"
 ssh-keygen -lf "$PUBLIC_KEY" >/dev/null 2>&1 || fail "host SSH public key is invalid: $PUBLIC_KEY"
 
-container_id="$(docker compose -f "$COMPOSE_FILE" ps -q awoki-opencode-ssh 2>/dev/null | head -n 1)"
+container_id="$("$COMPOSE_CMD" -f "$COMPOSE_FILE" ps -q awoki-opencode-ssh 2>/dev/null | head -n 1)"
 [[ -n "$container_id" ]] || fail "OpenCode SSH service container is not running"
 [[ "$(docker inspect -f '{{.State.Running}}' "$container_id" 2>/dev/null || true)" == "true" ]] || fail "OpenCode SSH service container is not running: $container_id"
 

@@ -50,9 +50,11 @@ KNOWN_PAYLOAD_ROLES = {
     "opencode_state",
     "dotenv",
     "ssh_container",
+    "network_monitor_mode",
+    "network_monitor_archives",
 }
 
-FILE_PAYLOAD_ROLES = {"harness_notes", "dotenv"}
+FILE_PAYLOAD_ROLES = {"harness_notes", "dotenv", "network_monitor_mode"}
 
 WORKSPACE_PLACEHOLDERS = {
     "README.md": "# Awoki workspace\n\nHuman-facing project workspace. Awoki core state lives in `.harness/`; global state lives in `.awoki-global/` or `/global` in the SSH container.\n\n- `projects/` — first-class project workspaces (`workspace/projects/<project_id>/`).\n- `notes/` — human notes you intentionally keep visible.\n- `corpora/` — documents/code/reports you may index intentionally.\n- `artifacts/` — project artifacts you choose to stage.\n- `reports/` — generated human reports.\n- `templates/` — reusable local templates.\n- `scratch/` — disposable local scratch space.\n",
@@ -345,50 +347,132 @@ def _qdrant_image_identity(image: str) -> dict[str, Any]:
     return result
 
 
-def _running_compose_services(root: Path) -> list[dict[str, str]]:
+def _lifecycle_query(command: list[str], *, root: Path,
+                     env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(command, cwd=root, env=env, text=True, capture_output=True,
+                              check=False, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        # Docker/Compose diagnostics may include interpolated settings. Never
+        # expose partial output or equate a hung daemon with a stopped runtime.
+        raise BackupError("Docker state lookup failed or timed out; runtime quiescence was not confirmed") from exc
+
+
+def _container_state(container_id: str, project: str, root: Path) -> tuple[str, str]:
+    # Inspect only lifecycle and ownership metadata, never container environment.
+    completed = _lifecycle_query(
+        ["docker", "inspect", "--format", '{{.State.Status}}\n{{index .Config.Labels "com.docker.compose.service"}}\n{{index .Config.Labels "com.docker.compose.project"}}\n{{index .Config.Labels "com.docker.compose.project.working_dir"}}', container_id],
+        root=root,
+    )
+    fields = completed.stdout.strip().splitlines()
+    if completed.returncode != 0 or len(fields) != 4 or fields[2] != project:
+        raise BackupError("cannot verify exact Awoki container ownership/state; retry once Docker is stable")
+    state, service, _, working_dir = fields
+    if not Path(working_dir).is_absolute() or Path(working_dir).resolve() != root.resolve():
+        raise BackupError("Compose project name is shared with another checkout; refusing to stop or copy its runtime")
+    if state not in {"created", "running", "paused", "restarting", "removing", "exited", "dead"} or service == "<no value>":
+        raise BackupError("unrecognized Awoki container state/service; refusing to assume quiescence")
+    return state, service
+
+
+def _running_compose_services(root: Path, *, require_docker: bool = False) -> list[dict[str, str]]:
     if shutil.which("docker") is None:
+        if require_docker:
+            raise BackupError("Docker is unavailable; cannot verify that this checkout's runtime is stopped")
         return []
-    version = subprocess.run(
-        ["docker", "compose", "version"],
-        cwd=root,
-        text=True,
-        capture_output=True,
-        check=False,
+    # Discover ownership from the base model, independently of the next-start
+    # mode. This also works for older checkouts without monitor overlays and
+    # lets operators disable monitoring on an older Compose installation.
+    # The exact project-label query below still includes monitor and one-off
+    # containers that are absent from that base model.
+    discovery_env = {**os.environ, "AWOKI_ROOT": str(root), "AWOKI_NETWORK_MONITOR": "0"}
+    version = _lifecycle_query(
+        [str(Path(__file__).resolve().parent / "bin" / "awoki-compose"), "version"],
+        root=root,
+        env=discovery_env,
     )
     if version.returncode != 0:
         detail = version.stderr.strip() or version.stdout.strip() or "unknown Docker Compose error"
         raise BackupError(f"cannot verify Awoki container state because Docker Compose is unavailable: {detail}")
     running: list[dict[str, str]] = []
+    seen_projects: set[str] = set()
     for filename in ("docker-compose.yml", "docker-compose.opencode.yml"):
         if not (root / filename).exists():
             continue
-        completed = subprocess.run(
-            ["docker", "compose", "-f", filename, "ps", "--status", "running", "--services"],
-            cwd=root,
-            text=True,
-            capture_output=True,
-            check=False,
+        completed = _lifecycle_query(
+            [str(Path(__file__).resolve().parent / "bin" / "awoki-compose"), "-f", filename, "config", "--format", "json"],
+            root=root,
+            env=discovery_env,
         )
         if completed.returncode != 0:
-            detail = completed.stderr.strip() or completed.stdout.strip() or "unknown Docker Compose error"
             raise BackupError(
-                f"cannot verify running services for {filename}: {detail}. "
+                f"cannot resolve the Compose project for {filename}. "
                 "Start/fix Docker and retry rather than assuming the runtime is stopped."
             )
-        for service in completed.stdout.splitlines():
-            service = service.strip()
-            if service:
-                running.append({"compose_file": filename, "service": service})
+        try:
+            project = json.loads(completed.stdout)["name"]
+        except (json.JSONDecodeError, KeyError, TypeError) as exc:
+            raise BackupError(f"cannot resolve the Compose project for {filename}") from exc
+        if not isinstance(project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", project):
+            raise BackupError(f"invalid Compose project identity for {filename}")
+        if project in seen_projects:
+            continue
+        seen_projects.add(project)
+        # Compose ps/stop may omit one-offs. Exact project labels include MCP
+        # stdio clients as well as paused/restarting containers and old overlays.
+        listed = _lifecycle_query(
+            ["docker", "ps", "-a", "--no-trunc", "--filter", f"label=com.docker.compose.project={project}", "--format", "{{.ID}}"],
+            root=root,
+        )
+        if listed.returncode != 0:
+            raise BackupError(f"cannot enumerate containers for {filename}; refusing to assume quiescence")
+        for container_id in listed.stdout.split():
+            if not re.fullmatch(r"[0-9a-f]{64}", container_id):
+                raise BackupError("invalid Docker container identity while checking quiescence")
+            state, service = _container_state(container_id, project, root)
+            if state not in {"exited", "dead"}:
+                running.append({"compose_file": filename, "service": service,
+                                "project": project, "container_id": container_id, "state": state})
     return running
 
 
 def _stop_compose(root: Path, running: list[dict[str, str]]) -> list[str]:
+    # Validate every exact owner before the first mutation. The two runtime
+    # variants can share a project name, so stop all clients before Compose down
+    # attempts to remove networks belonging to just one variant.
+    owned: list[tuple[dict[str, str], str]] = []
+    for row in running:
+        if row.get("container_id") and row.get("project"):
+            state, _ = _container_state(row["container_id"], row["project"], root)
+            if state == "removing":
+                raise BackupError("Awoki container is being removed; retry after Docker is stable")
+            owned.append((row, state))
+    for row, state in owned:
+        if state in {"exited", "dead"}:
+            continue
+        if state == "paused":
+            resumed = subprocess.run(["docker", "unpause", row["container_id"]],
+                                     cwd=root, text=True, capture_output=True, check=False)
+            if resumed.returncode != 0:
+                raise BackupError("cannot unpause an Awoki container for shutdown; no backup/restore was applied")
+        result = subprocess.run(["docker", "stop", row["container_id"]],
+                                cwd=root, text=True, capture_output=True, check=False)
+        if result.returncode != 0:
+            raise BackupError("failed to stop an Awoki container; no backup/restore was applied")
     files = sorted({row["compose_file"] for row in running})
     stopped: list[str] = []
     for filename in files:
+        shutdown_env = {**os.environ, "AWOKI_ROOT": str(root)}
+        overlay = ("docker-compose.opencode.netmon.yml" if Path(filename).name == "docker-compose.opencode.yml"
+                   else "docker-compose.netmon.yml")
+        if not (root / overlay).exists():
+            # A backup of an older checkout still supports --stop-containers.
+            # Current checkouts retain their selected overlay for full cleanup.
+            shutdown_env["AWOKI_NETWORK_MONITOR"] = "0"
         completed = subprocess.run(
-            ["docker", "compose", "-f", filename, "down"],
+            [str(Path(__file__).resolve().parent / "bin" / "awoki-compose"), "-f", filename, "down"],
             cwd=root,
+            env=shutdown_env,
             text=True,
             capture_output=True,
             check=False,
@@ -397,6 +481,22 @@ def _stop_compose(root: Path, running: list[dict[str, str]]) -> list[str]:
             detail = completed.stderr.strip() or completed.stdout.strip()
             raise BackupError(f"failed to stop services from {filename}: {detail}")
         stopped.append(filename)
+    projects = {row.get("project") for row in running if row.get("project")}
+    if projects:
+        # Preserve volumes and handle one-off clients that Compose down left
+        # running. Never widen this fallback beyond the selected project labels.
+        for row in _running_compose_services(root):
+            if row.get("project") not in projects:
+                continue
+            state, _ = _container_state(row["container_id"], row["project"], root)
+            if state in {"exited", "dead"}:
+                continue
+            if state in {"paused", "removing"}:
+                raise BackupError("Awoki container state changed during shutdown; retry after Docker is stable")
+            result = subprocess.run(["docker", "stop", row["container_id"]],
+                                    cwd=root, text=True, capture_output=True, check=False)
+            if result.returncode != 0:
+                raise BackupError("failed to stop an Awoki one-off container; no backup/restore was applied")
     return stopped
 
 
@@ -516,6 +616,34 @@ def _validate_source_symlink(path: Path, relative: PurePosixPath) -> None:
         raise BackupError(f"symlink escapes archived payload root: {path} -> {target_raw}")
 
 
+def _validate_monitor_path(path: Path, *, directory: bool = False) -> bool:
+    # These host settings/history paths must never traverse user-controlled
+    # aliases, including a dangling parent symlink when the child is absent.
+    if path.parent.is_symlink() or path.is_symlink():
+        raise BackupError("network monitor backup/restore paths must not use symlinks")
+    if path.parent.exists() and not path.parent.is_dir():
+        raise BackupError("network monitor parent must be a directory")
+    if not path.exists():
+        return False
+    mode = path.lstat().st_mode
+    if not (stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode)):
+        raise BackupError(f"network monitor {'archives must be a directory' if directory else 'mode must be a regular file'}")
+    return True
+
+
+def _validate_monitor_mode(raw: bytes) -> str:
+    if raw not in {b"monitor", b"monitor\n", b"off", b"off\n"}:
+        raise BackupError("network monitor mode must contain only monitor or off with an optional final newline")
+    return raw.decode("ascii").rstrip("\n")
+
+
+def _read_monitor_mode(path: Path) -> str | None:
+    if not _validate_monitor_path(path):
+        return None
+    with path.open("rb") as handle:
+        return _validate_monitor_mode(handle.read(65))
+
+
 def _build_payload_specs(
     root: Path,
     *,
@@ -538,6 +666,14 @@ def _build_payload_specs(
             _portable_global_exclude if mode == "portable" else _never_exclude,
         ),
     ]
+    monitor_mode = root / ".network-monitor" / "mode"
+    if _read_monitor_mode(monitor_mode) is not None:
+        specs.append(PayloadSpec("network_monitor_mode", monitor_mode,
+                                 f"{PAYLOAD_ROOT}/network_monitor_mode", "repo:.network-monitor/mode", _never_exclude))
+    archives = root / ".network-monitor" / "archives"
+    if _validate_monitor_path(archives, directory=True) and any(archives.iterdir()):
+        specs.append(PayloadSpec("network_monitor_archives", archives,
+                                 f"{PAYLOAD_ROOT}/network_monitor_archives", "repo:.network-monitor/archives", _never_exclude))
     if roots["configured_global"] != roots["repo_global"]:
         specs.append(PayloadSpec(
             "global_configured", roots["configured_global"], f"{PAYLOAD_ROOT}/global_configured", "configured:global_root",
@@ -618,6 +754,8 @@ def _iter_entries(spec: PayloadSpec) -> Iterator[Entry]:
                 directories.append((child_path, relative))
             elif stat.S_ISREG(mode) or stat.S_ISLNK(mode):
                 if stat.S_ISLNK(mode):
+                    if spec.role == "network_monitor_archives":
+                        raise BackupError("network monitor log archives must not contain symlinks")
                     _validate_source_symlink(child_path, relative)
                 yield Entry(child_path, arcname, st.st_size if stat.S_ISREG(mode) else 0)
             else:
@@ -677,6 +815,8 @@ def create_backup(
     root = root.resolve()
     if mode not in {"portable", "full"}:
         raise BackupError(f"unsupported backup mode: {mode}")
+    if mode == "full" and allow_live:
+        raise BackupError("full backups never allow --allow-live; stop all containers first")
     if not (root / ".harness").is_dir():
         raise BackupError(f"not an Awoki root: {root}")
     repository_issues = _repository_portability_issues(root)
@@ -717,6 +857,15 @@ def create_backup(
                 f"({details}), or explicitly use --stop-containers/--allow-live"
             )
 
+        monitor_logs: dict[str, Any] = {"status": "saved_exports_only", "exports": []}
+        if mode == "full":
+            # Export stopped Docker log volumes into host history files. They
+            # are restored as history, never injected into active log volumes.
+            from network_monitor_archive import NetworkMonitorArchiveError, export_logs
+            try:
+                monitor_logs = export_logs(root)
+            except NetworkMonitorArchiveError as exc:
+                raise BackupError(f"network monitor log export failed: {exc}") from exc
         specs = _build_payload_specs(
             root,
             mode=mode,
@@ -775,7 +924,9 @@ def create_backup(
                 "portable_reindex_default": "lexical",
                 "full_reindex_default": "none",
                 "named_docker_volumes_included": False,
-                "named_volume_note": "Neovim state and SSH server host-key volumes are recreated by the new installation.",
+                "named_volume_note": "Named Docker volumes are not copied. Full backups export stopped monitor log volumes as host history files; Neovim state and SSH host keys are recreated.",
+                "network_monitor_logs": monitor_logs,
+                "network_monitor_history_restored_as_files": True,
             },
         }
 
@@ -834,6 +985,7 @@ def create_backup(
         "contains_explicit_secrets": include_secrets,
         "contains_opencode_state": include_opencode_state,
         "containers_stopped": stopped,
+        "network_monitor_logs": monitor_logs,
     }
 
 
@@ -863,6 +1015,12 @@ def _validate_manifest_shape(manifest: dict[str, Any]) -> None:
             value = row.get(key)
             if not isinstance(value, int) or value < 0:
                 raise BackupError(f"backup payload {role} has invalid {key}: {value!r}")
+        if role in {"network_monitor_mode", "network_monitor_archives"}:
+            suffix = "mode" if role == "network_monitor_mode" else "archives"
+            if row.get("restore_kind") != f"repo:.network-monitor/{suffix}":
+                raise BackupError(f"invalid fixed restore path for {role}")
+        if role == "network_monitor_mode" and row["entry_count"] != 1:
+            raise BackupError("network monitor mode payload must contain exactly one regular file")
     required = {
         "workspace", "harness_state", "harness_artifacts", "harness_memory",
         "harness_notes", "global_repo",
@@ -987,6 +1145,8 @@ def verify_backup(archive: Path, *, require_checksum: bool = True) -> dict[str, 
                 matched = next((prefix for prefix in prefixes if member.name == prefix or member.name.startswith(prefix + "/")), None)
                 if matched is None:
                     raise BackupError(f"archive contains undeclared member: {member.name}")
+                if prefixes[matched]["role"] == "network_monitor_archives" and member.issym():
+                    raise BackupError("network monitor log archives must not contain symlinks")
                 suffix_text = member.name[len(matched):].lstrip("/")
                 if suffix_text and _payload_member_is_excluded(
                     str(manifest["mode"]), str(prefixes[matched]["role"]), PurePosixPath(suffix_text)
@@ -1018,6 +1178,11 @@ def verify_backup(archive: Path, *, require_checksum: bool = True) -> dict[str, 
                 if role in FILE_PAYLOAD_ROLES:
                     if count not in {0, 1} or (count == 1 and (root_member is None or not root_member.isfile())):
                         raise BackupError(f"file payload {role} must be empty or one regular file at {prefix}")
+                    if role == "network_monitor_mode":
+                        handle = tar.extractfile(root_member)
+                        if handle is None:
+                            raise BackupError("cannot read network monitor mode payload")
+                        _validate_monitor_mode(handle.read(65))
                 elif count > 0 and (root_member is None or not root_member.isdir()):
                     raise BackupError(f"directory payload {role} must have a directory root at {prefix}")
     except (tarfile.TarError, OSError) as exc:
@@ -1086,6 +1251,8 @@ def _restore_targets(root: Path, manifest: dict[str, Any]) -> dict[str, Path]:
         "opencode_state": root / ".opencode-state",
         "dotenv": root / ".env",
         "ssh_container": root / ".ssh-container",
+        "network_monitor_mode": root / ".network-monitor" / "mode",
+        "network_monitor_archives": root / ".network-monitor" / "archives",
     }
 
 
@@ -1117,6 +1284,10 @@ def _validate_restore_targets(
         target = targets.get(role)
         if target is None:
             raise BackupError(f"unknown payload role in archive: {role}")
+        if role == "network_monitor_mode":
+            _read_monitor_mode(target)
+        elif role == "network_monitor_archives":
+            _validate_monitor_path(target, directory=True)
 
         # Keep both path forms.  macOS exposes aliases such as /etc ->
         # /private/etc and /var -> /private/var.  Looking only at the resolved
@@ -1370,6 +1541,54 @@ def _apply_staged_payload(staged: Path, target: Path) -> None:
                 child.rmdir()
         else:
             _apply_staged_payload(child, destination)
+
+
+def _prepare_private_monitor_parent(target: Path) -> None:
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(target.parent, 0o700, follow_symlinks=False)
+
+
+def _publish_monitor_mode(staged: Path, target: Path) -> None:
+    if not _validate_monitor_path(staged):
+        raise BackupError("network monitor mode staging file is missing")
+    with staged.open("rb") as source:
+        raw = source.read(65)
+    _validate_monitor_mode(raw)
+    _read_monitor_mode(target)
+    _prepare_private_monitor_parent(target)
+    temporary: Path | None = None
+    try:
+        # Restore staging may be on a different filesystem (for example an
+        # overlay-backed container restoring into a bind mount). Publish from
+        # the destination directory so replacement is always same-filesystem.
+        descriptor, name = tempfile.mkstemp(prefix=".mode-restore-", dir=target.parent)
+        temporary = Path(name)
+        with os.fdopen(descriptor, "wb") as output:
+            os.fchmod(output.fileno(), 0o600)
+            output.write(raw)
+            output.flush()
+            os.fsync(output.fileno())
+        _read_monitor_mode(target)
+        os.replace(temporary, target)
+    except OSError as exc:
+        raise BackupError("could not publish the restored network monitor mode; the previous setting was preserved") from exc
+    finally:
+        if temporary is not None:
+            with contextlib.suppress(FileNotFoundError):
+                temporary.unlink()
+
+
+def _apply_private_monitor_history(staged: Path, target: Path) -> None:
+    _validate_monitor_path(target, directory=True)
+    _prepare_private_monitor_parent(target)
+    target.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(target, 0o700, follow_symlinks=False)
+    _apply_staged_payload(staged, target)
+    # Archive permissions are untrusted. All restored history is host-private,
+    # including directory names; generic payload permission semantics stay intact.
+    for path in target.rglob("*"):
+        os.chmod(path, 0o700 if path.is_dir() else 0o600, follow_symlinks=False)
+
 
 def _invalidate_portable_indexes(root: Path, targets: dict[str, Path], *, force: bool) -> None:
     derived = [
@@ -1679,6 +1898,12 @@ def restore_backup(
                 target = targets.get(role)
                 if target is None:
                     raise BackupError(f"unknown payload role in archive: {role}")
+                if role == "network_monitor_mode":
+                    handle = tar.extractfile(str(row["archive_prefix"]))
+                    if handle is None:
+                        raise BackupError("cannot read network monitor mode payload")
+                    if _read_monitor_mode(target) == _validate_monitor_mode(handle.read(65)):
+                        continue
                 if target.is_dir():
                     ignored_top = {"cache", "npm"} if role == "opencode_state" else set()
                     conflicts.extend(str(item) for item in _tree_conflicts(
@@ -1711,12 +1936,17 @@ def restore_backup(
                         "Awoki services started during restore staging; no destination data was changed "
                         f"({details})"
                     )
+                # Recheck host setting paths after staging and before deleting
+                # any destination data, including when --force was requested.
+                _validate_restore_targets(root, rows, targets)
                 if mode == "portable" and force:
                     _invalidate_portable_indexes(root, targets, force=True)
                 if force:
                     for row in rows:
                         role = str(row.get("role") or "")
                         target = targets[role]
+                        if role == "network_monitor_mode":
+                            continue
                         preserve_names: set[str] = set()
                         preserve_relative_paths: set[str] = set()
                         preserve_top_level: set[str] = set()
@@ -1739,7 +1969,12 @@ def restore_backup(
                     staged_path = staged.get(role)
                     if staged_path is None:
                         continue
-                    _apply_staged_payload(staged_path, targets[role])
+                    if role == "network_monitor_mode":
+                        _publish_monitor_mode(staged_path, targets[role])
+                    elif role == "network_monitor_archives":
+                        _apply_private_monitor_history(staged_path, targets[role])
+                    else:
+                        _apply_staged_payload(staged_path, targets[role])
 
         payload_roles = {str(row.get("role") or "") for row in rows}
         primary_global = targets["global_repo"]

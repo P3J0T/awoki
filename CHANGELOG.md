@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.3.0 — network visibility and recovery safeguards (2026-10-28)
+
+- Enables Docker network monitoring by default. Outbound TCP 80/443 passes through the pinned P3J0T sing-box fork; other traffic remains direct and monitored. Human-readable and JSONL logs show connection metadata without destination blocking, TLS decryption, request contents or model calls. Explicitly saved off settings remain off. See [network monitoring](docs/NETWORK_MONITOR.md).
+- Keeps the workload's network namespace independent of the monitor process, checks relay and collector health, and allows new connections directly when the relay fails. Status exposes degradation and observation gaps; logs are bounded observations, not a complete audit ledger.
+- Uses actual Docker TCP port bindings during runtime recreation, including adjacent ports that Docker displays as a range, while preserving checkout and service ownership checks.
+- Adds backup and restore support for the saved monitoring mode and exported log history. Full backups export retained logs after writers stop; restores keep history separate from the active log volume. Ownership and quiescence checks cover both runtime variants and active MCP clients.
+- Strengthens checkpoint and resume handling: a saved note retains its durable ID if later view maintenance fails; exact OpenCode message lookups have a 15-second deadline; stale event attribution, closed leads and unavailable recovery state remain explicit.
+- Detects changes to generated handoff/situation files before treating semantic vectors as current. Exact note recall stays available, unchanged repeated queries avoid needless reindexing, and remote vector refresh remains explicit.
+- Defers large code-index refreshes out of interactive search and bounds index-lock waits, so an unavailable or busy index can return actionable refresh guidance instead of holding the request indefinitely.
+- Upgrade rehearsal: 1,131 regression tests passed without skips, plus 8 native-fixture tests, actual OpenCode SDK checks, real MCP/Qdrant upgrade and rollback checks, and authenticated SSH/Web checks preserving the same session. These synthetic-data rehearsals used cached dependencies and OpenCode 1.18.30; they did not perform provider inference or establish reliable unattended model interpretation.
+- Upgrade with active work stopped and retain a verified pre-upgrade backup. Monitoring turns on at the next managed startup when no off setting exists; Docker Compose 2.24.4 or later is required. Changed generated summaries can require an explicit semantic-vector refresh while exact/text retrieval remains available. Rollback to v0.2.2 must use the pre-upgrade archive: older readers reject the new optional monitoring payloads. See [backup and restore](docs/BACKUP_RESTORE.md).
+- Public package version is `0.3.0`; internal harness version is `10.25`. Structural SQLite schema 4 and extraction profile `awoki-symbol-extraction-v6` are unchanged.
+
 ## v0.2.2 — investigation continuity and reference identity (2026-09-30)
 
 - Derives bounded goal and checkpoint pointers from ordinary saved notes, linking project handoff and session recovery without introducing another goal database. Missing saved goals remain valid exploration; competing or unavailable state requires reconciliation.

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+COMPOSE_CMD="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/awoki-compose"
+
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)"
 ENV_FILE="${AWOKI_ENV_FILE:-$ROOT/.env}"
 err=0
@@ -77,7 +79,7 @@ say "checking Docker"
 command -v docker >/dev/null 2>&1 || fail "docker not found"
 if command -v docker >/dev/null 2>&1; then
   docker compose version >/dev/null 2>&1 || fail "docker compose plugin not available"
-  compose_environment="$(cd "$ROOT" && docker compose config --environment 2>/dev/null || true)"
+  compose_environment="$(cd "$ROOT" && "$COMPOSE_CMD" config --environment 2>/dev/null || true)"
 fi
 
 say "checking Python for lightweight validation"

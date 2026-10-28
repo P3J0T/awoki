@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import json
 import os
@@ -109,7 +110,460 @@ def archive_names(path: Path) -> set[str]:
         return {member.name for member in tar.getmembers()}
 
 
+def mode_archive(path: Path, raw: bytes | None = b"monitor\n", *, suffix: str = "", kind: bytes = tarfile.REGTYPE,
+                 restore_kind: str = "repo:.network-monitor/mode") -> Path:
+    rows = [{"role": role, "archive_prefix": f"{backup.PAYLOAD_ROOT}/{role}",
+             "entry_count": 0, "regular_file_bytes": 0}
+            for role in ("workspace", "harness_state", "harness_artifacts", "harness_memory", "harness_notes", "global_repo")]
+    if raw is not None:
+        rows.append({"role": "network_monitor_mode", "archive_prefix": f"{backup.PAYLOAD_ROOT}/network_monitor_mode",
+                     "entry_count": 1, "regular_file_bytes": len(raw) if kind == tarfile.REGTYPE else 0,
+                     "restore_kind": restore_kind})
+    manifest = {"format": backup.BACKUP_FORMAT, "schema_version": 1, "mode": "portable", "payloads": rows}
+    with tarfile.open(path, "w:gz") as tar:
+        backup._write_json_member(tar, backup.MANIFEST_MEMBER, manifest)
+        if raw is not None:
+            member = tarfile.TarInfo(f"{backup.PAYLOAD_ROOT}/network_monitor_mode{suffix}")
+            member.type = kind
+            member.linkname = "mode" if kind == tarfile.SYMTYPE else ""
+            member.size = len(raw) if kind == tarfile.REGTYPE else 0
+            tar.addfile(member, io.BytesIO(raw) if kind == tarfile.REGTYPE else None)
+    backup._write_checksum(path, backup._sha256(path))
+    return path
+
+
 class BackupTests(unittest.TestCase):
+    def test_mode_payload_is_optional_and_preserves_only_the_exact_file(self):
+        for setting in (None, "off", "monitor"):
+            with self.subTest(setting=setting), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                root = make_root(base)
+                directory = root / ".network-monitor"
+                directory.mkdir()
+                (directory / "unrelated").write_text("not backup material")
+                if setting is not None:
+                    (directory / "mode").write_text(setting + "\n")
+                with env(AWOKI_GLOBAL_ROOT=root / ".awoki-global", AWOKI_GLOBAL_SKILLS_DIR=root / ".awoki-global" / "skills"), \
+                     mock.patch.object(backup, "_running_compose_services", return_value=[]):
+                    created = backup.create_backup(root, mode="portable", output_dir=base / "backups")
+                names = archive_names(Path(created["archive"]))
+                self.assertEqual(f"{backup.PAYLOAD_ROOT}/network_monitor_mode" in names, setting is not None)
+                self.assertFalse(any("unrelated" in name for name in names))
+                self.assertEqual(created["network_monitor_logs"]["status"], "saved_exports_only")
+
+    def test_invalid_mode_source_and_symlinked_parent_are_rejected(self):
+        for setup in ("invalid", "oversized", "directory", "fifo", "symlink", "parent_symlink", "dangling_parent"):
+            with self.subTest(setup=setup), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                root = make_root(base)
+                parent = root / ".network-monitor"
+                outside = base / "outside"
+                outside.mkdir()
+                (outside / "mode").write_text("monitor\n")
+                if setup in {"parent_symlink", "dangling_parent"}:
+                    parent.symlink_to(outside if setup == "parent_symlink" else base / "missing")
+                else:
+                    parent.mkdir()
+                    mode = parent / "mode"
+                    if setup == "directory":
+                        mode.mkdir()
+                    elif setup == "fifo":
+                        os.mkfifo(mode)
+                    elif setup == "symlink":
+                        mode.symlink_to(outside / "mode")
+                    else:
+                        mode.write_text("monitor\nextra" if setup == "invalid" else "x" * 100)
+                with env(AWOKI_GLOBAL_ROOT=root / ".awoki-global"), \
+                     mock.patch.object(backup, "_running_compose_services", return_value=[]):
+                    with self.assertRaisesRegex(backup.BackupError, "network monitor"):
+                        backup.create_backup(root, mode="portable", output_dir=base / "backups")
+
+    def test_mode_archive_rejects_invalid_content_paths_and_types_even_with_fresh_checksum(self):
+        cases = [dict(raw=b"invalid"), dict(raw=b"monitor\n\n"), dict(raw=b"monitor\x00"),
+                 dict(raw=b"monitor\n", suffix="/other"), dict(kind=tarfile.SYMTYPE),
+                 dict(kind=tarfile.DIRTYPE), dict(restore_kind="repo:.env")]
+        for params in cases:
+            with self.subTest(params=params), tempfile.TemporaryDirectory() as tmp:
+                archive = mode_archive(Path(tmp) / "bad.tar.gz", **params)
+                with self.assertRaises(backup.BackupError):
+                    backup.verify_backup(archive)
+
+    def test_mode_restore_keeps_siblings_and_old_archive_leaves_destination_setting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "destination"
+            parent = root / ".network-monitor"
+            parent.mkdir(parents=True)
+            sibling = parent / "local-setting"
+            sibling.write_text("keep")
+            archive = mode_archive(base / "new.tar.gz")
+            with env(AWOKI_GLOBAL_ROOT=root / ".awoki-global", AWOKI_GLOBAL_SKILLS_DIR=root / ".awoki-global" / "skills"), \
+                 mock.patch.object(backup, "_running_compose_services", return_value=[]), \
+                 mock.patch.object(backup, "_run_init"):
+                backup.restore_backup(root, archive, reindex="none")
+                self.assertEqual((parent / "mode").read_text(), "monitor\n")
+                # Matching settings are idempotent without force.
+                backup.restore_backup(root, archive, reindex="none")
+                old_archive = mode_archive(base / "old.tar.gz", raw=None)
+                backup.restore_backup(root, old_archive, force=True, reindex="none")
+            self.assertEqual((parent / "mode").read_text(), "monitor\n")
+            self.assertEqual(sibling.read_text(), "keep")
+
+    def test_conflicting_mode_requires_force_and_never_clears_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "destination"
+            parent = root / ".network-monitor"
+            parent.mkdir(parents=True)
+            (parent / "mode").write_text("off\n")
+            (parent / "other").write_text("preserved")
+            archive = mode_archive(base / "new.tar.gz")
+            with env(AWOKI_GLOBAL_ROOT=root / ".awoki-global", AWOKI_GLOBAL_SKILLS_DIR=root / ".awoki-global" / "skills"), \
+                 mock.patch.object(backup, "_running_compose_services", return_value=[]), \
+                 mock.patch.object(backup, "_run_init"):
+                with self.assertRaisesRegex(backup.BackupError, "overwrite existing"):
+                    backup.restore_backup(root, archive, reindex="none")
+                self.assertEqual((parent / "mode").read_text(), "off\n")
+                backup.restore_backup(root, archive, force=True, reindex="none")
+            self.assertEqual((parent / "mode").read_text(), "monitor\n")
+            self.assertEqual((parent / "other").read_text(), "preserved")
+
+    def test_mode_restore_publishes_from_destination_directory_across_filesystems(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / "destination"
+            parent = root / ".network-monitor"
+            parent.mkdir(parents=True)
+            target = parent / "mode"
+            target.write_text("off\n")
+            archive = mode_archive(base / "new.tar.gz")
+            replace = os.replace
+            published = []
+            def same_filesystem_replace(source, destination):
+                source, destination = Path(source), Path(destination)
+                if source.parent != destination.parent:
+                    raise OSError(errno.EXDEV, "synthetic cross-device publication")
+                self.assertEqual(destination, target)
+                self.assertTrue(source.name.startswith(".mode-restore-"))
+                self.assertEqual(source.read_bytes(), b"monitor\n")
+                self.assertEqual(source.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(target.read_bytes(), b"off\n")
+                published.append(source)
+                replace(source, destination)
+            with env(AWOKI_GLOBAL_ROOT=root / ".awoki-global", AWOKI_GLOBAL_SKILLS_DIR=root / ".awoki-global" / "skills"), \
+                 mock.patch.object(backup, "_running_compose_services", return_value=[]), \
+                 mock.patch.object(backup, "_run_init"), \
+                 mock.patch.object(backup.os, "replace", side_effect=same_filesystem_replace):
+                backup.restore_backup(root, archive, force=True, reindex="none")
+            self.assertEqual(len(published), 1)
+            self.assertEqual(target.read_bytes(), b"monitor\n")
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(list(parent.glob(".mode-restore-*")), [])
+
+    def test_failed_mode_flush_or_publication_preserves_previous_setting_and_cleans_temp(self):
+        for operation in ("fsync", "replace"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                staged = root / "staged"
+                staged.write_bytes(b"monitor\n")
+                parent = root / ".network-monitor"
+                parent.mkdir()
+                target = parent / "mode"
+                target.write_bytes(b"off\n")
+                (parent / "keep").write_text("untouched")
+                with mock.patch.object(backup.os, operation, side_effect=OSError(errno.EIO, "synthetic I/O failure")):
+                    with self.assertRaisesRegex(backup.BackupError, "previous setting was preserved"):
+                        backup._publish_monitor_mode(staged, target)
+                self.assertEqual(target.read_bytes(), b"off\n")
+                self.assertEqual(staged.read_bytes(), b"monitor\n")
+                self.assertEqual((parent / "keep").read_text(), "untouched")
+                self.assertEqual(list(parent.glob(".mode-restore-*")), [])
+
+    def test_force_mode_restore_rejects_symlinks_and_directory_before_touching_destination(self):
+        for setup in ("parent_symlink", "mode_symlink", "mode_directory"):
+            with self.subTest(setup=setup), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                root = base / "destination"
+                root.mkdir()
+                parent = root / ".network-monitor"
+                outside = base / "outside"
+                outside.mkdir()
+                (outside / "mode").write_text("off\n")
+                if setup == "parent_symlink":
+                    parent.symlink_to(outside)
+                else:
+                    parent.mkdir()
+                    if setup == "mode_symlink":
+                        (parent / "mode").symlink_to(outside / "mode")
+                    else:
+                        (parent / "mode").mkdir()
+                        (parent / "mode" / "keep").write_text("preserve")
+                archive = mode_archive(base / "new.tar.gz")
+                with env(AWOKI_GLOBAL_ROOT=root / ".awoki-global"), \
+                     mock.patch.object(backup, "_running_compose_services", return_value=[]):
+                    with self.assertRaisesRegex(backup.BackupError, "network monitor"):
+                        backup.restore_backup(root, archive, force=True, reindex="none")
+                self.assertEqual((outside / "mode").read_text(), "off\n")
+                if setup == "mode_directory":
+                    self.assertEqual((parent / "mode" / "keep").read_text(), "preserve")
+
+    def test_full_live_option_is_rejected_even_when_no_services_are_running(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(Path(tmp))
+            with mock.patch.object(backup, "_running_compose_services", return_value=[]) as query:
+                with self.assertRaisesRegex(backup.BackupError, "never allow --allow-live"):
+                    backup.create_backup(root, mode="full", output_dir=Path(tmp) / "backups", allow_live=True)
+                query.assert_not_called()
+
+    def test_monitor_history_round_trip_clamps_permissive_permissions_and_keeps_other_files(self):
+        for mode in ("portable", "full"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                source = make_root(base, "source")
+                history = source / ".network-monitor" / "archives" / "saved-run"
+                history.mkdir(parents=True)
+                (source / ".network-monitor" / "mode").write_text("monitor\n")
+                log_bytes = b'{"event":"connection","port":443}\n'
+                (history / "activity.jsonl").write_bytes(log_bytes)
+                # Even a valid archive carrying permissive source modes must
+                # produce private restored setting/history files and directories.
+                for path in (source / ".network-monitor", history.parent, history):
+                    path.chmod(0o777)
+                (source / ".network-monitor" / "mode").chmod(0o666)
+                (history / "activity.jsonl").chmod(0o666)
+                export_result = {"status": "exported", "exports": [{"directory": str(history), "file_count": 1}]}
+                with env(AWOKI_GLOBAL_ROOT=source / ".awoki-global", AWOKI_GLOBAL_SKILLS_DIR=source / ".awoki-global" / "skills"), \
+                     mock.patch.object(backup, "_running_compose_services", return_value=[]), \
+                     mock.patch("network_monitor_archive.export_logs", return_value=export_result) as export:
+                    created = backup.create_backup(source, mode=mode, output_dir=base / "backups")
+                self.assertEqual(export.call_count, int(mode == "full"))
+                verified = backup.verify_backup(Path(created["archive"]))
+                self.assertEqual(verified["manifest"]["schema_version"], 1)
+                self.assertTrue(verified["manifest"]["restore"]["network_monitor_history_restored_as_files"])
+                self.assertEqual(created["network_monitor_logs"]["status"], "exported" if mode == "full" else "saved_exports_only")
+                target = make_root(base, "target")
+                (target / ".network-monitor").mkdir()
+                (target / ".network-monitor" / "keep").write_text("local")
+                with env(AWOKI_GLOBAL_ROOT=target / ".awoki-global", AWOKI_GLOBAL_SKILLS_DIR=target / ".awoki-global" / "skills"), \
+                     mock.patch.object(backup, "_running_compose_services", return_value=[]):
+                    backup.restore_backup(target, Path(created["archive"]), force=True, reindex="none")
+                self.assertEqual((target / ".network-monitor" / "mode").read_text(), "monitor\n")
+                self.assertEqual((target / ".network-monitor" / "archives" / "saved-run" / "activity.jsonl").read_bytes(), log_bytes)
+                self.assertEqual((target / ".network-monitor" / "keep").read_text(), "local")
+                parent = target / ".network-monitor"
+                self.assertEqual(parent.stat().st_mode & 0o777, 0o700)
+                self.assertEqual((parent / "mode").stat().st_mode & 0o777, 0o600)
+                for path in (parent / "archives", *(parent / "archives").rglob("*")):
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o700 if path.is_dir() else 0o600)
+
+    def test_monitor_history_is_optional_and_symlinks_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = make_root(base)
+            history = root / ".network-monitor" / "archives"
+            history.mkdir(parents=True)
+            with env(AWOKI_GLOBAL_ROOT=root / ".awoki-global"), \
+                 mock.patch.object(backup, "_running_compose_services", return_value=[]):
+                created = backup.create_backup(root, mode="portable", output_dir=base / "empty")
+                self.assertNotIn(f"{backup.PAYLOAD_ROOT}/network_monitor_archives", archive_names(Path(created["archive"])))
+                (history / "a").write_text("history")
+                (history / "link").symlink_to("a")
+                with self.assertRaisesRegex(backup.BackupError, "must not contain symlinks"):
+                    backup.create_backup(root, mode="portable", output_dir=base / "symlink")
+
+    def test_full_monitor_export_failure_aborts_before_archive_creation(self):
+        from network_monitor_archive import NetworkMonitorArchiveError
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = make_root(base)
+            with mock.patch.object(backup, "_running_compose_services", return_value=[]), \
+                 mock.patch("network_monitor_archive.export_logs", side_effect=NetworkMonitorArchiveError("volume is active")):
+                with self.assertRaisesRegex(backup.BackupError, "network monitor log export failed"):
+                    backup.create_backup(root, mode="full", output_dir=base / "backups")
+            self.assertEqual(list((base / "backups").iterdir()), [])
+
+    def test_full_monitor_export_occurs_only_after_quiescence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = make_root(base)
+            with mock.patch.object(backup, "_running_compose_services", return_value=[{"compose_file": "docker-compose.yml", "service": "awoki-mcp"}]), \
+                 mock.patch("network_monitor_archive.export_logs") as export:
+                with self.assertRaisesRegex(backup.BackupError, "quiescence"):
+                    backup.create_backup(root, mode="full", output_dir=base / "backups")
+                export.assert_not_called()
+
+    def test_archive_history_target_rejects_parent_and_target_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "destination"
+            root.mkdir()
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            row = {"role": "network_monitor_archives"}
+            parent = root / ".network-monitor"
+            parent.symlink_to(outside)
+            targets = backup._restore_targets(root, {})
+            with self.assertRaisesRegex(backup.BackupError, "symlinks"):
+                backup._validate_restore_targets(root, [row], targets)
+            parent.unlink()
+            parent.mkdir()
+            (parent / "archives").symlink_to(outside)
+            with self.assertRaisesRegex(backup.BackupError, "symlinks"):
+                backup._validate_restore_targets(root, [row], targets)
+
+    def test_container_discovery_and_shutdown_support_older_root_without_overlays(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docker-compose.yml").write_text("services: {}\n")
+            cid = "a" * 64
+            def command(args, **kwargs):
+                stdout = ""
+                if args[-3:] == ["config", "--format", "json"]:
+                    stdout = '{"name":"test-project"}'
+                elif args[:2] == ["docker", "ps"]:
+                    stdout = cid + "\n"
+                elif args[:2] == ["docker", "inspect"]:
+                    stdout = f"running\nawoki-mcp\ntest-project\n{root}\n"
+                return mock.Mock(returncode=0, stdout=stdout, stderr="")
+            with mock.patch.object(backup.shutil, "which", return_value="/fake/docker"), \
+                 mock.patch.object(backup.subprocess, "run", side_effect=command) as run:
+                running = backup._running_compose_services(root)
+                with mock.patch.object(backup, "_running_compose_services", return_value=[]):
+                    backup._stop_compose(root, running)
+            self.assertEqual(running[0]["container_id"], cid)
+            self.assertEqual(running[0]["service"], "awoki-mcp")
+            for call in run.call_args_list:
+                if call.args[0][0] != "docker":
+                    self.assertTrue(call.args[0][0].endswith("/.harness/bin/awoki-compose"))
+                    self.assertEqual(call.kwargs["env"]["AWOKI_ROOT"], str(root))
+                    self.assertEqual(call.kwargs["env"]["AWOKI_NETWORK_MONITOR"], "0")
+            self.assertEqual(run.call_args_list[-1].args[0][-3:], ["-f", "docker-compose.yml", "down"])
+
+    def test_stop_keeps_monitor_overlay_for_current_checkout_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docker-compose.netmon.yml").write_text("services: {}\n")
+            row = {"container_id": "a" * 64, "project": "exact", "service": "awoki-netmon",
+                   "state": "running", "compose_file": "docker-compose.yml"}
+            with mock.patch.dict(os.environ, {"AWOKI_NETWORK_MONITOR": "1"}), \
+                 mock.patch.object(backup, "_container_state", return_value=("running", "awoki-netmon")), \
+                 mock.patch.object(backup, "_running_compose_services", return_value=[]), \
+                 mock.patch.object(backup.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+                backup._stop_compose(root, [row])
+            downs = [call for call in run.call_args_list if call.args[0][-1] == "down"]
+            self.assertEqual(len(downs), 1)
+            self.assertEqual(downs[0].kwargs["env"]["AWOKI_NETWORK_MONITOR"], "1")
+
+    def test_older_root_without_overlays_still_finds_live_monitor_and_oneoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docker-compose.yml").write_text("services: {}\n")
+            identities = {"a" * 64: "awoki-netmon", "b" * 64: "awoki-mcp"}
+            def command(args, **kwargs):
+                output = ""
+                if args[0] != "docker":
+                    self.assertEqual(kwargs["env"]["AWOKI_NETWORK_MONITOR"], "0")
+                    self.assertFalse((root / "docker-compose.netmon.yml").exists())
+                    if args[-3:] == ["config", "--format", "json"]:
+                        output = '{"name":"legacy-project"}'
+                elif args[:2] == ["docker", "ps"]:
+                    self.assertIn("label=com.docker.compose.project=legacy-project", args)
+                    self.assertFalse(any("oneoff" in arg or "service=" in arg for arg in args))
+                    output = "\n".join(identities)
+                elif args[:2] == ["docker", "inspect"]:
+                    output = f"running\n{identities[args[-1]]}\nlegacy-project\n{root}\n"
+                return mock.Mock(returncode=0, stdout=output, stderr="")
+            with mock.patch.dict(os.environ, {"AWOKI_NETWORK_MONITOR": "1"}), \
+                 mock.patch.object(backup.shutil, "which", return_value="/fake/docker"), \
+                 mock.patch.object(backup.subprocess, "run", side_effect=command):
+                rows = backup._running_compose_services(root)
+            self.assertEqual({row["service"] for row in rows}, set(identities.values()))
+
+    def test_required_docker_discovery_does_not_assume_missing_cli_means_stopped(self):
+        with mock.patch.object(backup.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(backup.BackupError, "Docker is unavailable"):
+                backup._running_compose_services(Path("/tmp"), require_docker=True)
+
+    def test_lifecycle_discovery_bounds_every_query_and_preserves_timeout_as_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docker-compose.yml").write_text("services: {}\n")
+            for failing_stage in ("version", "config", "ps", "inspect"):
+                def command(args, **kwargs):
+                    self.assertEqual(kwargs["timeout"], 30)
+                    stage = ("version" if args[-1] == "version" else "config" if "config" in args
+                             else "ps" if args[:2] == ["docker", "ps"] else "inspect")
+                    if stage == failing_stage:
+                        raise backup.subprocess.TimeoutExpired(args, 30, output="private-output", stderr="private-error")
+                    output = ('{"name":"test-project"}' if stage == "config" else
+                              "a" * 64 if stage == "ps" else "")
+                    return mock.Mock(returncode=0, stdout=output, stderr="")
+                with self.subTest(stage=failing_stage), \
+                     mock.patch.object(backup.shutil, "which", return_value="/fake/docker"), \
+                     mock.patch.object(backup.subprocess, "run", side_effect=command):
+                    with self.assertRaisesRegex(backup.BackupError, "timed out") as error:
+                        backup._running_compose_services(root)
+                    self.assertNotIn("private-", str(error.exception))
+
+    def test_quiescence_includes_oneoffs_paused_and_transitional_states_once_per_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for filename in ("docker-compose.yml", "docker-compose.opencode.yml"):
+                (root / filename).write_text("services: {}\n")
+            states = ["running", "paused", "restarting", "removing", "created", "exited", "dead"]
+            ids = {format(i + 1, "064x"): state for i, state in enumerate(states)}
+            def command(args, **kwargs):
+                stdout = ""
+                if args[-3:] == ["config", "--format", "json"]:
+                    stdout = '{"name":"exact-project"}'
+                elif args[:2] == ["docker", "ps"]:
+                    self.assertIn("label=com.docker.compose.project=exact-project", args)
+                    self.assertNotIn("label=com.docker.compose.oneoff=False", args)
+                    stdout = "\n".join(ids)
+                elif args[:2] == ["docker", "inspect"]:
+                    stdout = f"{ids[args[-1]]}\nawoki-mcp\nexact-project\n{root}\n"
+                return mock.Mock(returncode=0, stdout=stdout, stderr="")
+            with mock.patch.object(backup.shutil, "which", return_value="docker"), \
+                 mock.patch.object(backup.subprocess, "run", side_effect=command) as run:
+                rows = backup._running_compose_services(root)
+            self.assertEqual({row["state"] for row in rows}, set(states) - {"exited", "dead"})
+            self.assertEqual(sum(call.args[0][:2] == ["docker", "ps"] for call in run.call_args_list), 1)
+
+    def test_quiescence_fails_closed_on_wrong_project_or_unknown_state(self):
+        for output in ("running\nawoki-mcp\nunrelated\n/tmp", "unknown\nawoki-mcp\nexact\n/tmp", "running\nawoki-mcp\nexact\n/another-checkout", ""):
+            with self.subTest(output=output), mock.patch.object(backup.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=output)):
+                with self.assertRaises(backup.BackupError):
+                    backup._container_state("a" * 64, "exact", Path("/tmp"))
+
+    def test_stop_unpauses_and_stops_leftover_exact_oneoff_without_deleting_volumes(self):
+        row = {"container_id": "a" * 64, "project": "exact", "service": "awoki-mcp",
+               "state": "paused", "compose_file": "docker-compose.yml"}
+        other = {**row, "project": "unrelated", "container_id": "b" * 64}
+        with mock.patch.object(backup, "_container_state", side_effect=[("paused", "awoki-mcp"), ("running", "awoki-mcp")]), \
+             mock.patch.object(backup, "_running_compose_services", return_value=[row, other]), \
+             mock.patch.object(backup.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+            backup._stop_compose(Path("/tmp"), [row])
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(commands[0], ["docker", "unpause", row["container_id"]])
+        self.assertEqual(commands[-1], ["docker", "stop", row["container_id"]])
+        self.assertFalse(any("-v" in args or "--volumes" in args or other["container_id"] in args for args in commands))
+
+    def test_stop_handles_shared_project_variants_before_down_and_validates_all_owners_first(self):
+        rows = [{"container_id": char * 64, "project": "exact", "service": service,
+                 "state": "running", "compose_file": "docker-compose.yml"}
+                for char, service in (("a", "awoki-mcp"), ("b", "awoki-opencode-ssh"))]
+        with mock.patch.object(backup, "_container_state", return_value=("running", "service")), \
+             mock.patch.object(backup, "_running_compose_services", return_value=[]), \
+             mock.patch.object(backup.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+            backup._stop_compose(Path("/tmp"), rows)
+        self.assertEqual([call.args[0] for call in run.call_args_list[:2]],
+                         [["docker", "stop", row["container_id"]] for row in rows])
+        self.assertEqual(run.call_args_list[2].args[0][-1], "down")
+        with mock.patch.object(backup, "_container_state", side_effect=[("running", "service"), backup.BackupError("foreign checkout")]), \
+             mock.patch.object(backup.subprocess, "run") as run:
+            with self.assertRaisesRegex(backup.BackupError, "foreign checkout"):
+                backup._stop_compose(Path("/tmp"), rows)
+            run.assert_not_called()
+
     def test_portable_backup_keeps_canonical_data_and_excludes_derived_and_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -193,7 +647,7 @@ class BackupTests(unittest.TestCase):
             root = make_root(base)
             running = [{"compose_file": "docker-compose.yml", "service": "qdrant"}]
             with mock.patch.object(backup, "_running_compose_services", return_value=running):
-                with self.assertRaisesRegex(backup.BackupError, "raw Qdrant storage may never be copied live"):
+                with self.assertRaisesRegex(backup.BackupError, "never allow --allow-live"):
                     backup.create_backup(root, mode="full", output_dir=base / "backups", allow_live=True)
 
     def test_portable_restore_maps_data_and_invalidates_derived_indexes(self):
@@ -416,7 +870,7 @@ class BackupTests(unittest.TestCase):
             running = [{"compose_file": "docker-compose.opencode.yml", "service": "awoki-opencode-ssh"}]
             with mock.patch.object(backup, "_running_compose_services", return_value=running):
                 with self.assertRaisesRegex(backup.BackupError, "require complete quiescence"):
-                    backup.create_backup(root, mode="full", output_dir=base / "backups", allow_live=True)
+                    backup.create_backup(root, mode="full", output_dir=base / "backups")
 
     def test_restore_refuses_any_running_service(self):
         with tempfile.TemporaryDirectory() as tmp:

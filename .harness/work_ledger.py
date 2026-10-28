@@ -212,7 +212,8 @@ def _reconcile_todo_ids(state: dict[str, Any], cleaned: list[dict[str, Any]]) ->
         assigned.append(item)
     return assigned
 
-def sync_todos(root: Path, session_id: str, todos: list[Any], *, todos_omitted: int = 0) -> dict[str, Any]:
+def sync_todos(root: Path, session_id: str, todos: list[Any], *, todos_omitted: int = 0,
+               source_user_message_id: str = "") -> dict[str, Any]:
     if not session_id.strip():
         return {"status": "ignored", "reason": "missing_session_id"}
     if not isinstance(todos, list) or any(
@@ -221,11 +222,20 @@ def sync_todos(root: Path, session_id: str, todos: list[Any], *, todos_omitted: 
         for item in todos
     ):
         return {"status": "rejected", "reason": "invalid_todos", "previous_state_preserved": True}
+    if not isinstance(source_user_message_id, str) or len(source_user_message_id) > MAX_ID:
+        return {"status": "rejected", "reason": "invalid_todo_origin", "previous_state_preserved": True}
+    source_user_message_id = source_user_message_id.strip()
     path = _path(root, session_id)
     source_omitted = min(todos_omitted, 1_000_000) if type(todos_omitted) is int and todos_omitted >= 0 else 0
     cleaned = [row for item in todos[:MAX_TODOS] if (row := _clean_todo(item)) is not None]
     with _lock(path):
         state = {**_base(session_id), **_read(path)}
+        # A delayed earlier-turn update must neither replace a newer mirror nor
+        # clear its review guard. Compare while holding the same lock as the write.
+        current_user_message_id = str(state.get("last_user_message_id") or "")
+        if source_user_message_id and source_user_message_id != current_user_message_id:
+            return {"status": "rejected", "reason": "todo_user_turn_mismatch", "previous_state_preserved": True}
+        current_origin = bool(source_user_message_id)
         attachment = project_workspace.session_attachment_status(root, session_id)
         if attachment["status"] == "unknown":
             return {"status": "rejected", "reason": "session_scope_unavailable", "previous_state_preserved": True}
@@ -241,7 +251,7 @@ def sync_todos(root: Path, session_id: str, todos: list[Any], *, todos_omitted: 
             "project_id": old_project if stale_scope else current_project,
             "updated_at": _now(),
             "todo_generation": int(state.get("todo_generation") or 0) + 1,
-            "todos_need_review": stale_scope or (unchanged and bool(state.get("todos_need_review"))),
+            "todos_need_review": stale_scope or not current_origin or (unchanged and bool(state.get("todos_need_review"))),
             "todos": reconciled,
             "todos_omitted": max(0, len(todos) - MAX_TODOS) + source_omitted,
         })

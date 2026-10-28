@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Configure and inspect the optional monitor without exposing runtime secrets."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+
+def run(args: list[str], *, root: Path, capture: bool = True,
+        env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(args, cwd=root, env=env, text=True, check=True,
+                          stdout=subprocess.PIPE if capture else None,
+                          stderr=subprocess.PIPE if capture else None,
+                          timeout=30 if capture else None)
+
+
+def namespace_identity(identity: str, *, root: Path, env: dict[str, str]) -> str:
+    value = run(["docker", "exec", identity, "python3", "-c",
+                 'import os; print(os.readlink("/proc/self/ns/net"))'], root=root, env=env).stdout.strip()
+    if not re.fullmatch(r"net:\[[0-9]+\]", value):
+        raise ValueError("could not verify a kernel network namespace identity")
+    return value
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("enable", "disable", "status", "logs", "export"))
+    parser.add_argument("--runtime", choices=("opencode", "mcp"), default="opencode")
+    parser.add_argument("--json", action="store_true", help="show JSON status or JSONL activity")
+    parser.add_argument("--tail", type=int, default=50, help="recent activity lines (1–10000)")
+    parser.add_argument("--follow", action="store_true", help="follow the current log, including rotation")
+    args = parser.parse_args()
+    if not 1 <= args.tail <= 10000:
+        parser.error("--tail must be between 1 and 10000")
+    root = Path(os.environ.get("AWOKI_ROOT") or Path(__file__).resolve().parents[2]).resolve()
+    wrapper = str(root / ".harness/bin/awoki-compose")
+    env = dict(os.environ, AWOKI_ROOT=str(root))
+    if args.action == "export":
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from network_monitor_archive import export_logs
+        from backup import BackupError, _operation_lock
+        try:
+            with _operation_lock(root):
+                result = export_logs(root, runtime=args.runtime)
+        except BackupError as exc:
+            raise ValueError(str(exc)) from exc
+        if args.json:
+            print(json.dumps(result, ensure_ascii=True, sort_keys=True))
+        elif result["status"] == "absent":
+            reasons = {
+                "docker_cli_unavailable": "Docker is unavailable; retained monitor volumes could not be checked.",
+                "no_compose_files": "No Compose configuration was found for this runtime.",
+                "no_retained_volume": "No retained network-monitor log volume was found for this runtime.",
+            }
+            print(reasons.get(result.get("reason"), "No network-monitor log export was created."))
+        else:
+            for exported in result["exports"]:
+                print(f"Network log history saved: {exported['directory']} ({exported['file_count']} files)")
+        return 0
+    if args.action in ("enable", "disable"):
+        # Configure persistent state independently of a one-command override.
+        env.pop("AWOKI_NETWORK_MONITOR", None)
+        state = root / ".network-monitor"
+        path = state / "mode"
+        if state.is_symlink() or path.is_symlink():
+            raise ValueError("network monitor state must not use symlinks")
+        desired = "monitor" if args.action == "enable" else "off"
+        previous = run([wrapper, "--monitor-mode"], root=root, env=env).stdout.strip()
+        if desired != previous:
+            # Reuse exact project/checkout discovery rather than Compose ps,
+            # which can omit one-off MCP clients or old monitor services. Its
+            # base-only config lookup does not require the monitor overlay or
+            # the newer Compose version needed to start monitoring.
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+            from backup import BackupError, _running_compose_services
+            try:
+                running = _running_compose_services(root, require_docker=True)
+            except BackupError as exc:
+                raise ValueError(str(exc)) from exc
+            if any(row["state"] != "created" for row in running):
+                raise ValueError("stop this checkout's runtime with its current profile before changing mode; "
+                                 "then configure the monitor and start the runtime again")
+        state.mkdir(mode=0o700, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=".mode-", dir=state)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as output:
+                output.write(desired + "\n")
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+        print(f"Network monitoring configured: {desired}. Runtime starts use this saved setting.")
+        if "AWOKI_NETWORK_MONITOR" in os.environ:
+            print("The current shell's AWOKI_NETWORK_MONITOR override still takes precedence.")
+        return 0
+
+    mode = run([wrapper, "--monitor-mode"], root=root, env=env).stdout.strip()
+    filename = "docker-compose.opencode.yml" if args.runtime == "opencode" else "docker-compose.yml"
+    compose = [wrapper, "-f", str(root / filename)]
+    if mode != "monitor":
+        if args.action == "logs":
+            raise ValueError("network monitoring is off; no running gateway is selected")
+        print(json.dumps({"mode": "off", "runtime": args.runtime}) if args.json
+              else f"Network monitoring: off ({args.runtime}).")
+        return 0
+    active = run([*compose, "ps", "-a", "-q", "awoki-netmon"], root=root, env=env).stdout.strip()
+    if not active:
+        if args.action == "logs":
+            raise ValueError("monitor is configured but its gateway is not running")
+        print(json.dumps({"mode": "monitor", "runtime": args.runtime, "state": "stopped"}) if args.json
+              else f"Network monitoring: configured, gateway stopped ({args.runtime}).")
+        return 0
+    if len(active.splitlines()) != 1:
+        raise ValueError("expected exactly one monitor gateway")
+    workload = run(["docker", "inspect", "--format",
+                    '{{ index .Config.Labels "io.awoki.network_monitor.workload" }}', active],
+                   root=root, env=env).stdout.strip()
+    if workload != args.runtime:
+        raise ValueError("the running gateway belongs to a different runtime; select its --runtime")
+    state_name = run(["docker", "inspect", "--format", "{{.State.Status}}", active],
+                     root=root, env=env).stdout.strip()
+    if state_name != "running":
+        if args.action == "logs":
+            raise ValueError("monitor gateway must be running to read its logs")
+        known = ("created", "exited", "dead", "paused", "restarting", "removing")
+        state_name = state_name if state_name in known else "unknown"
+        print(json.dumps({"mode": "monitor", "runtime": args.runtime, "state": state_name, "ready": False})
+              if args.json else f"Network monitoring: gateway {state_name} ({args.runtime}).")
+        return 0
+    if args.action == "status":
+        owner = run([*compose, "ps", "-a", "-q", "awoki-netns"], root=root, env=env).stdout.strip()
+        owner_state, infrastructure_reason = "missing", "namespace_owner_missing"
+        active_workloads = mismatched_workloads = 0
+        unverified_workloads = 0
+        owner_namespace = ""
+        if owner:
+            if len(owner.splitlines()) != 1:
+                raise ValueError("expected exactly one network namespace owner")
+            owner_workload = run(["docker", "inspect", "--format",
+                                  '{{ index .Config.Labels "io.awoki.network_monitor.workload" }}', owner],
+                                 root=root, env=env).stdout.strip()
+            if owner_workload != args.runtime:
+                raise ValueError("the namespace owner belongs to a different runtime")
+            owner_state = run(["docker", "inspect", "--format", "{{.State.Status}}", owner],
+                              root=root, env=env).stdout.strip()
+            namespace = run(["docker", "inspect", "--format", "{{.HostConfig.NetworkMode}}", active],
+                            root=root, env=env).stdout.strip()
+            infrastructure_reason = ("namespace_owner_not_running" if owner_state != "running" else
+                                     "namespace_owner_mismatch" if namespace != "container:" + owner else "")
+            if owner_state == "running":
+                try:
+                    owner_namespace = namespace_identity(owner, root=root, env=env)
+                    if namespace_identity(active, root=root, env=env) != owner_namespace:
+                        infrastructure_reason = "namespace_owner_mismatch"
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    infrastructure_reason = infrastructure_reason or "namespace_identity_unavailable"
+            project = run(["docker", "inspect", "--format",
+                           '{{ index .Config.Labels "com.docker.compose.project" }}', owner],
+                          root=root, env=env).stdout.strip()
+            if not project or project in ("<no value>", "<nil>"):
+                raise ValueError("cannot confirm the namespace owner's Compose project")
+            service = "awoki-mcp" if args.runtime == "mcp" else "awoki-opencode-ssh"
+            selection = ["docker", "ps", "-q", "--filter", "label=com.docker.compose.project=" + project,
+                         "--filter", "label=com.docker.compose.service=" + service]
+            sessions = run(selection, root=root, env=env).stdout.split()
+            for session in sessions:
+                try:
+                    details = run(["docker", "inspect", "--format",
+                                   "{{.State.Status}} {{.HostConfig.NetworkMode}}", session],
+                                  root=root, env=env).stdout.split()
+                except subprocess.CalledProcessError:
+                    # One-off containers disappear when their client exits.
+                    if not run([*selection, "--filter", "id=" + session], root=root, env=env).stdout.strip():
+                        continue
+                    raise
+                if len(details) != 2:
+                    raise ValueError("cannot confirm an active workload network namespace")
+                if details[0] in ("created", "exited", "dead"):
+                    continue
+                active_workloads += 1
+                if details[1] != "container:" + owner:
+                    mismatched_workloads += 1
+                elif details[0] != "running" or not owner_namespace:
+                    unverified_workloads += 1
+                else:
+                    try:
+                        if namespace_identity(session, root=root, env=env) != owner_namespace:
+                            mismatched_workloads += 1
+                    except (ValueError, OSError, subprocess.SubprocessError):
+                        unverified_workloads += 1
+            if mismatched_workloads and not infrastructure_reason:
+                infrastructure_reason = "workload_namespace_mismatch"
+            elif unverified_workloads and not infrastructure_reason:
+                infrastructure_reason = "workload_namespace_unverified"
+        result = run([*compose, "exec", "-T", "awoki-netmon", "python3",
+                      "/opt/awoki-netmon/gateway.py", "status"], root=root, env=env)
+        status = json.loads(result.stdout)
+        status.update(active_workloads=active_workloads,
+                      mismatched_workloads=mismatched_workloads,
+                      unverified_workloads=unverified_workloads)
+        if args.runtime == "mcp":
+            status.update(active_mcp_sessions=active_workloads,
+                          mismatched_mcp_sessions=mismatched_workloads,
+                          unverified_mcp_sessions=unverified_workloads)
+        status["namespace_owner_state"] = owner_state if owner_state in (
+            "running", "created", "exited", "dead", "paused", "restarting", "removing", "missing") else "unknown"
+        if infrastructure_reason:
+            status.update(ready=False, mode="infrastructure_unavailable", reason=infrastructure_reason,
+                          proxy_active=False, ipv4_proxy_active=False, ipv6_proxy_active=False)
+            status["degraded_components"] = list(dict.fromkeys(status.get("degraded_components", []) + [infrastructure_reason]))
+        if args.json:
+            print(json.dumps(status, ensure_ascii=True, sort_keys=True))
+        else:
+            print("Network monitor status:")
+            for key, value in sorted(status.items()):
+                print(f"  {key}: {json.dumps(value, ensure_ascii=True) if isinstance(value, (dict, list)) else value}")
+        return 0
+    name = "activity.jsonl" if args.json else "activity.log"
+    command = [*compose, "exec", "-T", "awoki-netmon", "tail", "-n", str(args.tail)]
+    if args.follow:
+        command.append("-F")
+    command.append("/var/log/awoki-network-monitor/" + name)
+    run(command, root=root, capture=False, env=env)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        # Do not echo captured Compose output: it may contain interpolation data.
+        message = str(exc) if isinstance(exc, ValueError) else f"operation failed ({type(exc).__name__}); runtime state was not confirmed"
+        print(f"[awoki] {message}", file=sys.stderr)
+        raise SystemExit(2)

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+COMPOSE_CMD="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/awoki-compose"
+
 ROOT="${AWOKI_ROOT:-${HARNESS_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}}"
 COMPOSE="$ROOT/docker-compose.yml"
 "$ROOT/.harness/bin/awoki-backup" lock-check >/dev/null
@@ -10,22 +12,134 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 127
 fi
 
-if ! docker compose version >/dev/null 2>&1; then
+if ! "$COMPOSE_CMD" version >/dev/null 2>&1; then
   echo "docker compose plugin is required for Awoki" >&2
   exit 127
+fi
+MONITOR_ENABLED="$("$COMPOSE_CMD" --monitor-enabled)"
+
+active_mcp_sessions=0
+namespace_identity() {
+  local value
+  if ! value="$(docker exec "$1" python3 -c 'import os; print(os.readlink("/proc/self/ns/net"))')"; then
+    echo '[awoki] could not verify a kernel network namespace identity; startup stopped' >&2
+    return 2
+  fi
+  [[ "$value" =~ ^net:\[[0-9]+\]$ ]] || {
+    echo '[awoki] could not verify a kernel network namespace identity' >&2
+    return 2
+  }
+  printf '%s\n' "$value"
+}
+check_mcp_namespaces() {
+  local expected_keeper="$1" identities identity details state namespace keeper_namespace="" client_namespace
+  active_mcp_sessions=0
+  identities="$(docker ps -q --filter "label=com.docker.compose.project=$monitor_project" \
+    --filter 'label=com.docker.compose.service=awoki-mcp')"
+  for identity in $identities; do
+    if ! details="$(docker inspect -f '{{ .State.Status }} {{ .HostConfig.NetworkMode }}' "$identity" 2>/dev/null)"; then
+      # A --rm stdio session may naturally exit between enumeration and inspect.
+      [[ -z "$(docker ps -q --filter "id=$identity" \
+        --filter "label=com.docker.compose.project=$monitor_project" \
+        --filter 'label=com.docker.compose.service=awoki-mcp')" ]] && continue
+      echo '[awoki] could not verify an active MCP session network namespace; retry startup' >&2
+      return 2
+    fi
+    read -r state namespace <<<"$details"
+    case "$state" in exited|dead|created) continue ;; esac
+    active_mcp_sessions=$((active_mcp_sessions + 1))
+    if [[ -z "$expected_keeper" || "$namespace" != "container:$expected_keeper" ]]; then
+      echo '[awoki] workload_namespace_mismatch: an active MCP session still uses a different network namespace.' >&2
+      echo '[awoki] Disconnect the existing MCP clients, then reconnect them before starting a new session. No existing session was stopped.' >&2
+      return 2
+    fi
+    if [[ -z "$keeper_namespace" ]]; then
+      if [[ "$(docker inspect -f '{{ .State.Status }}' "$expected_keeper")" != running ]]; then
+        echo '[awoki] the namespace owner is not running while MCP clients are connected; disconnect and reconnect the clients before rebuilding it.' >&2
+        return 2
+      fi
+      keeper_namespace="$(namespace_identity "$expected_keeper")" || return 2
+    fi
+    if [[ "$state" != running ]]; then
+      echo '[awoki] an MCP client is paused or changing state; resume it or disconnect and reconnect it before starting another session.' >&2
+      return 2
+    fi
+    client_namespace="$(namespace_identity "$identity")" || return 2
+    if [[ "$client_namespace" != "$keeper_namespace" ]]; then
+      echo '[awoki] workload_namespace_mismatch: a connected MCP client retains an old kernel network namespace.' >&2
+      echo '[awoki] Disconnect the existing MCP clients, then reconnect them. No existing session was stopped.' >&2
+      return 2
+    fi
+  done
+}
+
+if [[ "$MONITOR_ENABLED" == 1 ]]; then
+  # The exact project label includes Compose one-off containers, which ordinary
+  # `compose ps` can omit. Parse only the name; never display interpolated config.
+  monitor_project="$("$COMPOSE_CMD" -f "$COMPOSE" config --format json | python3 -c '
+import json, sys
+name = json.load(sys.stdin).get("name")
+if not isinstance(name, str) or not name:
+    raise SystemExit("[awoki] could not resolve the MCP Compose project")
+print(name)
+')"
+  existing_keeper="$("$COMPOSE_CMD" -f "$COMPOSE" ps -a -q awoki-netns)"
+  check_mcp_namespaces "$existing_keeper"
 fi
 
 # All operational logs go to stderr so MCP stdio on stdout stays clean.
 if [[ "${AWOKI_FORCE_BUILD:-0}" == "1" ]] || ! docker image inspect awoki-mcp:latest >/dev/null 2>&1; then
   echo "[awoki] building MCP image" >&2
-  docker compose -f "$COMPOSE" build awoki-mcp >/dev/null
+  "$COMPOSE_CMD" -f "$COMPOSE" build awoki-mcp >/dev/null
 else
   echo "[awoki] using existing MCP image awoki-mcp:latest" >&2
 fi
+if [[ "$MONITOR_ENABLED" == 1 ]] && {
+  [[ "${AWOKI_FORCE_BUILD:-0}" == 1 ]] || ! docker image inspect awoki-network-monitor:local >/dev/null 2>&1;
+}; then
+  "$COMPOSE_CMD" -f "$COMPOSE" build awoki-netmon >/dev/null
+fi
 
 echo "[awoki] starting qdrant" >&2
-docker compose -f "$COMPOSE" up -d qdrant >/dev/null
-"$ROOT/.harness/bin/wait-qdrant"
+"$COMPOSE_CMD" -f "$COMPOSE" up -d qdrant >/dev/null
+if [[ "$MONITOR_ENABLED" == 1 ]]; then
+  existing_keeper="$("$COMPOSE_CMD" -f "$COMPOSE" ps -a -q awoki-netns)"
+  check_mcp_namespaces "$existing_keeper"
+  keeper_up=("$COMPOSE_CMD" -f "$COMPOSE" up -d --wait --wait-timeout 45)
+  # A running stdio process cannot move into a replacement namespace. Defer
+  # keeper image/config changes until all clients have disconnected.
+  if (( active_mcp_sessions > 0 )); then keeper_up+=(--no-recreate); fi
+  "${keeper_up[@]}" awoki-netns >/dev/null
+  keeper_id="$("$COMPOSE_CMD" -f "$COMPOSE" ps -q awoki-netns)"
+  check_mcp_namespaces "$keeper_id"
+  old_monitor="$("$COMPOSE_CMD" -f "$COMPOSE" ps -a -q awoki-netmon)"
+  monitor_up=("$COMPOSE_CMD" -f "$COMPOSE" up -d --wait --wait-timeout 45 --no-deps)
+  if [[ -n "$old_monitor" ]]; then
+    if [[ "$(docker inspect -f '{{ .HostConfig.NetworkMode }}' "$old_monitor")" != "container:$keeper_id" ]] ||
+       [[ "$(docker inspect -f '{{ .State.Status }}' "$old_monitor")" != running ]]; then
+      monitor_up+=(--force-recreate)
+    else
+      # Assignment preserves probe failure; command substitutions inside [[ ]]
+      # could both fail to empty strings and accidentally compare equal.
+      old_monitor_namespace="$(namespace_identity "$old_monitor")" || exit 2
+      current_keeper_namespace="$(namespace_identity "$keeper_id")" || exit 2
+      if [[ "$old_monitor_namespace" != "$current_keeper_namespace" ]]; then
+        monitor_up+=(--force-recreate)
+      fi
+    fi
+  fi
+  "${monitor_up[@]}" awoki-netmon >/dev/null
+fi
+# Probe the same Docker DNS and network namespace that the stdio MCP will use.
+# A published host port can be absent or reach another service; it is not proof
+# that this workload can reach its Qdrant dependency.
+AWOKI_QDRANT_WAIT_COMPOSE_FILE="$COMPOSE" \
+AWOKI_QDRANT_WAIT_SERVICE=awoki-mcp \
+  "$ROOT/.harness/bin/wait-qdrant" >/dev/null
+
+if [[ "$MONITOR_ENABLED" == 1 ]]; then check_mcp_namespaces "$keeper_id"; fi
 
 echo "[awoki] starting MCP over stdio" >&2
-exec docker compose -f "$COMPOSE" run --rm -T awoki-mcp
+# Dependencies were checked explicitly. Letting run reconcile them again could
+# replace the keeper underneath an already connected stdio client.
+exec "$COMPOSE_CMD" -f "$COMPOSE" run --rm -T --no-deps awoki-mcp

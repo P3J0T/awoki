@@ -101,6 +101,7 @@ id_ed25519
 # OpenCode-over-SSH container state
 /.opencode-state/
 /.ssh-container/
+/.network-monitor/
 /.awoki-global/
 
 # OS/editor

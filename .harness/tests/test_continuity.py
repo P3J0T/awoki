@@ -27,6 +27,7 @@ import continuations
 import continuity_migration
 import indexing_policy
 import awoki
+import harness_core
 from harness_core import (
     HarnessPaths,
     harness_self_check,
@@ -1169,6 +1170,151 @@ class ContinuityFirstTests(unittest.TestCase):
             stale_vector_search.assert_not_called()
             self.assertEqual(stale["index_refresh"]["status"], "indexed")
 
+    def test_resume_invalidates_only_changed_generated_vectors_and_keeps_exact_recall(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = self.make_paths(Path(td))
+            project_create("demo", paths=paths)
+            saved = project_capture("Warm-query resume marker", kind="finding", paths=paths)
+            pp = project_workspace.paths_for(paths.root, "demo")
+            with mock.patch("harness_core.rag_backend.index_qdrant", return_value={"status": "indexed", "backend": "qdrant"}):
+                project_refresh("demo", include_qdrant=True, paths=paths)
+            canonical = pp.continuity.read_bytes()
+            handoff = pp.handoff.read_bytes()
+            with mock.patch("harness_core.rag_backend.search_qdrant", return_value=[]) as vectors:
+                warm = project_search("Warm-query", name="demo", paths=paths)
+            self.assertTrue(warm["retrieval"]["qdrant"]["project_current"])
+            vectors.assert_called_once()
+            project_resume("demo", paths=paths)
+            status = project_status("demo", paths=paths)
+            self.assertNotEqual(handoff, pp.handoff.read_bytes())
+            self.assertFalse(status["index_freshness"]["generated_views_match"])
+            self.assertFalse(status["index_freshness"]["fresh"])
+            with mock.patch("harness_core.index_project", side_effect=AssertionError("exact recall must not index")), \
+                 mock.patch("harness_core.rag_backend.search_qdrant", side_effect=AssertionError("exact recall must not embed")):
+                recalled = project_search(name="demo", record_ids=[saved["id"]], paths=paths)
+            self.assertEqual(recalled["records"][0]["id"], saved["id"])
+            self.assertEqual(pp.continuity.read_bytes(), canonical)
+            with mock.patch("harness_core.rag_backend.search_qdrant", return_value=[]) as stale_vectors, \
+                 mock.patch("harness_core.rag_backend.index_qdrant", side_effect=AssertionError("automatic refresh must be local")):
+                stale = project_search("Warm-query", name="demo", paths=paths)
+                self.assertEqual(stale["index_refresh"]["status"], "indexed")
+                self.assertFalse(stale["retrieval"]["qdrant"]["project_current"])
+                stable_views = (pp.situation.read_bytes(), pp.handoff.read_bytes())
+                with mock.patch("harness_core.index_project", side_effect=AssertionError("unchanged views must not rebuild")):
+                    for _ in range(2):
+                        self.assertTrue(project_status("demo", paths=paths)["index_freshness"]["fresh"])
+                        repeated = project_search("Warm-query", name="demo", paths=paths)
+                        self.assertEqual(repeated["index_refresh"]["status"], "current")
+                stale_vectors.assert_not_called()
+            self.assertEqual(stable_views, (pp.situation.read_bytes(), pp.handoff.read_bytes()))
+            with mock.patch("harness_core.rag_backend.index_qdrant", return_value={"status": "indexed", "backend": "qdrant"}) as rebuild:
+                project_refresh("demo", include_qdrant=True, paths=paths)
+            rebuild.assert_called_once()
+            with mock.patch("harness_core.rag_backend.search_qdrant", return_value=[]) as refreshed_vectors:
+                restored = project_search("Warm-query", name="demo", paths=paths)
+            self.assertTrue(restored["retrieval"]["qdrant"]["project_current"])
+            refreshed_vectors.assert_called_once()
+            self.assertEqual(pp.continuity.read_bytes(), canonical)
+
+    def test_no_auto_fts_rejects_generated_byte_drift_even_when_metadata_matches(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = self.make_paths(Path(td))
+            project_create("demo", paths=paths)
+            project_capture("Byte drift marker", kind="finding", paths=paths)
+            pp = project_workspace.paths_for(paths.root, "demo")
+            with mock.patch("harness_core.rag_backend.index_qdrant", return_value={"status": "indexed", "backend": "qdrant"}):
+                project_refresh("demo", include_qdrant=True, paths=paths)
+            before = pp.handoff.stat()
+            original = pp.handoff.read_bytes()
+            changed = original.replace(b"Byte drift marker", b"Fake drift marker")
+            self.assertNotEqual(original, changed)
+            self.assertEqual(len(original), len(changed))
+            pp.handoff.write_bytes(changed)
+            os.utime(pp.handoff, ns=(before.st_atime_ns, before.st_mtime_ns))
+            with mock.patch.dict(os.environ, {"AWOKI_DISABLE_AUTO_FTS": "1"}), \
+                 mock.patch("harness_core.index_project", side_effect=AssertionError("auto FTS is disabled")), \
+                 mock.patch("harness_core.rag_backend.search_qdrant", return_value=[]) as vectors, \
+                 mock.patch("project_workspace.indexed_generated_views_match", wraps=project_workspace.indexed_generated_views_match) as checks:
+                result = harness_core.search_rag("drift marker", paths=paths)
+            self.assertFalse(result["retrieval"]["qdrant"]["project_current"])
+            vectors.assert_not_called()
+            checks.assert_called_once()
+
+    def test_generated_view_probe_rejects_unknown_decisions_and_unbounded_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = self.make_paths(Path(td))
+            project_create("demo", paths=paths)
+            project_refresh("demo", include_qdrant=False, paths=paths)
+            pp = project_workspace.paths_for(paths.root, "demo")
+            manifest = indexing_policy.read_index_manifest(pp.index_manifest)
+            self.assertTrue(project_workspace.indexed_generated_views_match(pp, manifest))
+            relative = pp.handoff.relative_to(paths.root).as_posix()
+            row = next(row for row in manifest["included"] if row["path"] == relative)
+            for change in ("missing", "duplicate", "no_hash", "contradictory_selection"):
+                bad = json.loads(json.dumps(manifest))
+                if change == "missing":
+                    bad["included"] = [row for row in bad["included"] if row["path"] != relative]
+                elif change == "duplicate":
+                    bad["included"].append(dict(row))
+                elif change == "no_hash":
+                    next(row for row in bad["included"] if row["path"] == relative).pop("content_hash")
+                else:
+                    next(row for row in bad["included"] if row["path"] == relative)["included"] = False
+                with self.subTest(decision=change):
+                    self.assertFalse(project_workspace.indexed_generated_views_match(pp, bad))
+            original = pp.handoff.read_bytes()
+            for change in ("missing", "oversize", "symlink", "fifo"):
+                pp.handoff.unlink(missing_ok=True)
+                if change == "oversize":
+                    pp.handoff.write_bytes(b"x" * (128 * 1024 + 1))
+                elif change == "symlink":
+                    pp.handoff.symlink_to(pp.situation)
+                elif change == "fifo":
+                    os.mkfifo(pp.handoff)
+                with self.subTest(file=change):
+                    self.assertFalse(project_workspace.indexed_generated_views_match(pp, manifest))
+                pp.handoff.unlink(missing_ok=True)
+                pp.handoff.write_bytes(original)
+
+    def test_generated_view_probe_respects_policy_and_no_rag_eligibility(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = self.make_paths(Path(td))
+            project_create("demo", paths=paths)
+            pp = project_workspace.paths_for(paths.root, "demo")
+            marker = pp.handoff.with_name("HANDOFF.md.no-rag")
+            marker.touch()
+            project_refresh("demo", include_qdrant=False, paths=paths)
+            manifest = indexing_policy.read_index_manifest(pp.index_manifest)
+            self.assertTrue(project_workspace.indexed_generated_views_match(pp, manifest))
+            marker.unlink()
+            self.assertFalse(project_workspace.indexed_generated_views_match(pp, manifest))
+            meta = json.loads(pp.project_json.read_text())
+            meta["rag"].update({"index_handoff": False, "index_situation": False})
+            pp.project_json.write_text(json.dumps(meta))
+            project_refresh("demo", include_qdrant=False, paths=paths)
+            manifest = indexing_policy.read_index_manifest(pp.index_manifest)
+            pp.handoff.unlink()
+            pp.situation.unlink()
+            self.assertTrue(project_workspace.indexed_generated_views_match(pp, manifest))
+
+    def test_incremental_capture_generated_views_settle_without_repeated_refresh(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = self.make_paths(Path(td))
+            project_create("demo", paths=paths)
+            project_refresh("demo", include_qdrant=False, paths=paths)
+            saved = project_capture("Incremental stable view marker", kind="finding", paths=paths)
+            self.assertEqual(saved["exact_index_sync"]["status"], "incrementally_indexed")
+            with mock.patch("harness_core.rag_backend.index_qdrant", side_effect=AssertionError("no embedding")):
+                # One local settlement can update the renderer's source generation.
+                project_search("Incremental stable view", name="demo", paths=paths)
+                pp = project_workspace.paths_for(paths.root, "demo")
+                views = (pp.situation.read_bytes(), pp.handoff.read_bytes())
+                with mock.patch("harness_core.index_project", side_effect=AssertionError("no repeated refresh")):
+                    for _ in range(3):
+                        self.assertTrue(project_status("demo", paths=paths)["index_freshness"]["fresh"])
+                        self.assertEqual(project_search("Incremental stable view", name="demo", paths=paths)["index_refresh"]["status"], "current")
+                self.assertEqual(views, (pp.situation.read_bytes(), pp.handoff.read_bytes()))
+
     def test_codebase_search_enables_and_searches_project_repo(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1195,13 +1341,8 @@ class ContinuityFirstTests(unittest.TestCase):
             root = Path(td)
             paths = self.make_paths(root)
             project_create("demo", paths=paths)
-            pp = project_workspace.paths_for(root, "demo")
-            manifest = {
-                "document_set_hash": "same",
-                "backends": {"qdrant": {"status": "indexed", "document_set_hash": "same"}},
-            }
-            pp.index_manifest.parent.mkdir(parents=True, exist_ok=True)
-            pp.index_manifest.write_text(json.dumps(manifest), encoding="utf-8")
+            with mock.patch("harness_core.rag_backend.index_qdrant", return_value={"status": "indexed", "backend": "qdrant"}):
+                project_refresh("demo", include_qdrant=True, paths=paths)
             with mock.patch("harness_core.rag_backend.search_qdrant", return_value=[]) as search:
                 project_capture("JWT validation is local", name="demo", paths=paths)
             self.assertTrue(search.call_args.kwargs["memory_only"])
@@ -1872,7 +2013,7 @@ class DurableWorkLedgerTests(unittest.TestCase):
             self.assertIn("Run acceptance Test 6", context["context"])
             refreshed = opencode_events.sync_todos(root, session_id, [
                 {"id": "3", "content": "Follow the user's newer direction", "status": "in_progress", "priority": "high"},
-            ])
+            ], source_user_message_id="msg-user-1")
             self.assertEqual(refreshed["status"], "saved")
             self.assertFalse(session_work_status(session_id=session_id, paths=paths)["todos_need_review"])
 

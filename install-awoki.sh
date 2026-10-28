@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="${AWOKI_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 cd "$ROOT"
+COMPOSE_CMD="$ROOT/.harness/bin/awoki-compose"
 
 INTERACTIVE=1
 CONFIGURE_ONLY=0
@@ -481,8 +482,8 @@ run_static_preflight() {
   make dependencies-check
   make dev-preflight
   python3 .harness/validate.py
-  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-    docker compose -f "$COMPOSE_FILE" config >/dev/null
+  if command -v docker >/dev/null 2>&1 && "$COMPOSE_CMD" version >/dev/null 2>&1; then
+    "$COMPOSE_CMD" -f "$COMPOSE_FILE" config >/dev/null
     echo "[awoki] Docker Compose configuration parses successfully."
   fi
 }
@@ -562,7 +563,7 @@ PY
 
 reconcile_interactive() {
   command -v docker >/dev/null 2>&1 || return 0
-  docker compose version >/dev/null 2>&1 || return 0
+  "$COMPOSE_CMD" version >/dev/null 2>&1 || return 0
   local runtime_id rc new_name
   runtime_id="$(read_runtime_instance_id)"
   while true; do
@@ -906,16 +907,16 @@ EOF_CONFLICT
 run_opencode_post_setup() {
   local any_change=0
   if prompt_yes_no "Run OpenCode provider credential login wizard now?" no; then
-    docker compose -f "$COMPOSE_FILE" exec -u op -e HOME=/home/op -e OPENCODE_CONFIG_DIR=/awoki/.opencode awoki-opencode-ssh opencode auth login
+    "$COMPOSE_CMD" -f "$COMPOSE_FILE" exec -u op -e HOME=/home/op -e OPENCODE_CONFIG_DIR=/awoki/.opencode awoki-opencode-ssh opencode auth login
     any_change=1
   fi
   if prompt_yes_no "Run OpenCode MCP add wizard now?" no; then
-    docker compose -f "$COMPOSE_FILE" exec -u op -e HOME=/home/op -e OPENCODE_CONFIG_DIR=/awoki/.opencode awoki-opencode-ssh opencode mcp add
+    "$COMPOSE_CMD" -f "$COMPOSE_FILE" exec -u op -e HOME=/home/op -e OPENCODE_CONFIG_DIR=/awoki/.opencode awoki-opencode-ssh opencode mcp add
     any_change=1
   fi
   if (( any_change )); then
     echo "[awoki] OpenCode state/config changed. Restarting only the OpenCode SSH service so the Web backend reloads it."
-    docker compose -f "$COMPOSE_FILE" restart awoki-opencode-ssh
+    "$COMPOSE_CMD" -f "$COMPOSE_FILE" restart awoki-opencode-ssh
     AWOKI_RUNTIME_CONFLICT_POLICY=ask make opencode-ssh-up
   fi
 }

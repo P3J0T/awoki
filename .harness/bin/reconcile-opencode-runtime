@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+COMPOSE_CMD="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/awoki-compose"
+
 ROOT="${AWOKI_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 COMPOSE_FILE="${1:-docker-compose.opencode.yml}"
 POLICY="${AWOKI_RUNTIME_CONFLICT_POLICY:-auto}"
@@ -20,7 +22,7 @@ command -v docker >/dev/null 2>&1 || {
   echo "[awoki] docker is unavailable" >&2
   exit 3
 }
-docker compose version >/dev/null 2>&1 || {
+"$COMPOSE_CMD" version >/dev/null 2>&1 || {
   echo "[awoki] docker compose is unavailable" >&2
   exit 3
 }
@@ -63,8 +65,10 @@ seen_ids=""
 # considers that container part of its active model. Discover Compose-labelled
 # Awoki service containers globally too, then scope them by the recorded
 # working-directory identity before making any cleanup decision.
-for service in qdrant awoki-opencode-ssh; do
-  compose_ids_raw="$(docker compose -f "$COMPOSE_FILE" ps -a -q "$service" 2>/dev/null || true)"
+services=(qdrant awoki-opencode-ssh)
+if [[ "$("$COMPOSE_CMD" --monitor-enabled)" == 1 ]]; then services+=(awoki-netmon awoki-netns); fi
+for service in "${services[@]}"; do
+  compose_ids_raw="$("$COMPOSE_CMD" -f "$COMPOSE_FILE" ps -a -q "$service" 2>/dev/null || true)"
   compose_ids=""
   for compose_candidate_id in $compose_ids_raw; do
     compose_cid="$(docker inspect -f '{{ .Id }}' "$compose_candidate_id" 2>/dev/null || true)"
@@ -98,6 +102,17 @@ for service in qdrant awoki-opencode-ssh; do
     # must have a trustworthy checkout identity or we fail closed.
     from_current_compose=0
     case " $compose_ids " in *" $cid "*) from_current_compose=1 ;; esac
+
+    if [[ "$service" == awoki-netmon || "$service" == awoki-netns ]]; then
+      actual_workload="$(docker inspect -f '{{ index .Config.Labels "io.awoki.network_monitor.workload" }}' "$cid" 2>/dev/null || true)"
+      if [[ "$actual_workload" != opencode ]]; then
+        if (( from_current_compose )); then
+          echo '[awoki] monitor namespace belongs to another or unrecognized runtime variant; stop that runtime first or use a distinct AWOKI_COMPOSE_PROJECT_NAME.' >&2
+          exit 3
+        fi
+        continue
+      fi
+    fi
 
     if [[ -z "$actual_root" ]]; then
       if (( from_current_compose )); then

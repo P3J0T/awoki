@@ -16,7 +16,8 @@ const responseOverrides = new Map();
 let invalidResponse = "", hangingCommand = "", killed = 0;
 let delayRecovery = false, releaseRecovery;
 const safeRecovery = "Awoki recovery snapshot: verified scope; no saved goal is valid exploration. Follow the newest user request. Read exact note details only if needed.";
-if (scenario === "bridge_timeout" || scenario === "logging_timeout" || scenario === "recovery_timeout") {
+if (scenario === "bridge_timeout" || scenario === "logging_timeout" || scenario === "recovery_timeout"
+    || scenario.startsWith("exact_lookup_timeout_")) {
   const schedule = globalThis.setTimeout;
   globalThis.setTimeout = (fn, ms, ...args) => schedule(fn, [15000, 2000].includes(ms) ? 5 : ms, ...args);
 }
@@ -116,7 +117,62 @@ const transform = async messages => {
   return messages;
 };
 
-if (scenario === "recovery_retained_tail") {
+if (scenario.startsWith("exact_lookup_timeout_")) {
+  // The API promise deliberately ignores cancellation, like a wedged SDK/transport.
+  // Hook deadlines must still release queues and never infer an exact receipt.
+  let finishLate;
+  lookup = () => new Promise(resolve => {finishLate = resolve;});
+  const settled = async promise => Promise.race([
+    promise.then(() => true), new Promise(resolve => setTimeout(() => resolve(false), 100)),
+  ]);
+  await user();
+  if (scenario === "exact_lookup_timeout_user") {
+    assert.equal(await settled(emit("message.updated", {info: {id: "stuck-user", sessionID: sid, role: "user"}})), true,
+      "A hung exact user lookup must not pin pending-user recovery forever");
+    assert.equal(calls.at(-1).signal.aborted, true, "Deadline also aborts the supported SDK transport");
+    const rows = recoveryMessages("after-user-timeout"); await transform(rows);
+    assert.equal(rows.at(-1).parts.length, 2, "Timed-out classification releases pending recovery guard");
+    await emit("todo.updated", {sessionID: sid, todos: [{id: "t1", content: "Needs review", status: "pending", priority: "medium"}]});
+    assert.equal((await payloads[0]).source_user_message_id, "", "Timed-out classification remains unknown");
+    finishLate(nativeUser("stuck-user", [part("text", {text: "PRIVATE_LATE_CANARY"}, "stuck-user")]));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(generations().length, 1, "A late reply cannot register the timed-out human");
+    lookup = async () => nativeUser("next-human", [part("text", {text: "PRIVATE_NEXT_CANARY"}, "next-human")]);
+    await emit("message.updated", {info: {id: "next-human", sessionID: sid, role: "user"}});
+    assert.equal(arg(generations().at(-1), "--message-id"), "next-human", "A later exact user is not blocked by the old queue");
+  } else if (scenario === "exact_lookup_timeout_autocontinue") {
+    await compacting(); await summaryText();
+    assert.equal(await settled(autocontinue()), true, "A hung summary lookup must release native autocontinue");
+    assert.equal(calls.at(-1).signal.aborted, true);
+    finishLate(summaryData()); await new Promise(resolve => setImmediate(resolve));
+    await compacted(); await delta("answer"); lookup = nativeLookup; await idle();
+    assert.equal(terminals().length, 0, "A late summary reply cannot create a compaction witness");
+  } else {
+    if (scenario === "exact_lookup_timeout_parent") {
+      lookup = async request => request.path.messageID === "summary" ? summaryData()
+        : new Promise(resolve => {finishLate = resolve;});
+      await delta("summary");
+    } else if (scenario === "exact_lookup_timeout_continuation_parent") {
+      await witness(); await delta("answer");
+      lookup = async request => request.path.messageID === "answer"
+        ? exact("answer", "synthetic", {time: {created: 3, completed: 4}})
+        : new Promise(resolve => {finishLate = resolve;});
+    } else await delta();
+    assert.equal(await settled(idle()), true, "A hung exact assistant/parent lookup must release the idle queue");
+    assert.equal(calls.at(-1).signal.aborted, true);
+    assert.equal(terminals().length, 0);
+    const before = calls.length;
+    await idle();
+    assert.equal(calls.length, before, "A timeout must not start an idle retry loop");
+    finishLate(scenario === "exact_lookup_timeout_parent"
+      ? nativeUser("marker", [part("compaction", {auto: true}, "marker")])
+      : scenario === "exact_lookup_timeout_continuation_parent" ? syntheticUser() : exact());
+    await new Promise(resolve => setImmediate(resolve));
+    await idle(); assert.equal(terminals().length, 0, "Late API data cannot create a terminal receipt");
+    await delta("next-answer"); lookup = async () => exact("next-answer", "u1");
+    await idle(); assert.equal(terminals().length, 1, "New activity can recover after a timed-out lookup");
+  }
+} else if (scenario === "recovery_retained_tail") {
   for (const retainedTail of [false, true]) {
     const summaryID = "summary-tail-" + retainedTail;
     const summary = recoveryMessages(summaryID)[0];
@@ -358,7 +414,41 @@ if (scenario === "recovery_retained_tail") {
     await emit("todo.updated", {sessionID: sid, todos});
   await emit("todo.updated", {sessionID: sid, todos: []});
   assert.deepEqual(await Promise.all(payloads), [{todos: [{...valid,
-    content_truncated: false}], todos_omitted: 0}, {todos: [], todos_omitted: 0}]);
+    content_truncated: false}], todos_omitted: 0, source_user_message_id: ""},
+    {todos: [], todos_omitted: 0, source_user_message_id: ""}]);
+} else if (scenario === "todo_user_binding") {
+  const valid = {id: "t1", content: "Reconcile the active work", status: "pending", priority: "medium"};
+  const sync = () => emit("todo.updated", {sessionID: sid, todos: [valid]});
+  await sync();
+  assert.equal((await payloads[0]).source_user_message_id, "", "Fresh instances cannot invent a current human identity");
+  await user("human-current"); await sync();
+  assert.equal((await payloads[1]).source_user_message_id, "human-current");
+  let release;
+  lookup = () => new Promise(resolve => {release = resolve;});
+  const unknownUser = emit("message.updated", {info: {id: "unclassified-user", sessionID: sid, role: "user"}});
+  await until(() => Boolean(release));
+  await sync();
+  assert.equal((await payloads[2]).source_user_message_id, "", "Pending user classification cannot certify an older human");
+  release({}); await unknownUser;
+  await sync();
+  assert.equal((await payloads[3]).source_user_message_id, "", "Failed user classification must remain unknown after its lookup finishes");
+  await user("human-reconciled"); await sync();
+  assert.equal((await payloads[4]).source_user_message_id, "human-reconciled", "A newly classified human restores known TODO freshness");
+} else if (scenario === "todo_registration_order") {
+  delayFirstUser = true;
+  const registering = user("u1"); await until(() => Boolean(releaseFirstUser));
+  const syncing = emit("todo.updated", {sessionID: sid, todos: [
+    {id: "t1", content: "Work observed under u1", status: "pending", priority: "medium"},
+  ]});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(payloads.length, 0, "Current-turn TODO write must await its observed human registration");
+  const newerUser = user("u2");
+  releaseFirstUser(); await Promise.all([registering, syncing, newerUser]);
+  assert.equal((await payloads[0]).source_user_message_id, "u1", "A later human cannot relabel an older TODO while its write waits");
+  await emit("todo.updated", {sessionID: sid, todos: [
+    {id: "t1", content: "Work observed under u2", status: "pending", priority: "medium"},
+  ]});
+  assert.equal((await payloads[1]).source_user_message_id, "u2", "Newer legitimate work carries its own human identity");
 } else if (scenario === "todo_truncation_metadata") {
   const refs = Array.from({length: 10}, (_, n) => "cont_saved_" + n);
   const valid = {id: "t1", content: "x".repeat(810) + " " + refs.join(" "), status: "pending", priority: "medium"};
@@ -462,7 +552,9 @@ if (scenario === "recovery_retained_tail") {
   await delta();
   await hooks["experimental.text.complete"]({sessionID: sid, messageID: "a1", partID: "text"}, {text: "PRIVATE_ANSWER_CANARY"});
   lookup = async request => {
-    assert.deepEqual(request, {path: {id: sid, messageID: "a1"}, query: {directory: "/owned/project"}});
+    const {signal, ...identity} = request;
+    assert.deepEqual(identity, {path: {id: sid, messageID: "a1"}, query: {directory: "/owned/project"}});
+    assert.ok(signal instanceof AbortSignal && !signal.aborted);
     return exact("a1", "u1", {}, [
       part("reasoning", {text: "PRIVATE_REASONING_CANARY"}),
       part("text", {text: "PRIVATE_ANSWER_CANARY"}),
@@ -820,6 +912,21 @@ class PluginMessageFallbackTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_hung_exact_user_lookup_releases_recovery_and_rejects_late_reply(self):
+        self.run_scenario("exact_lookup_timeout_user")
+
+    def test_hung_exact_assistant_lookup_releases_idle_and_rejects_late_reply(self):
+        self.run_scenario("exact_lookup_timeout_assistant")
+
+    def test_hung_exact_parent_lookup_cannot_block_idle_or_create_late_summary_receipt(self):
+        self.run_scenario("exact_lookup_timeout_parent")
+
+    def test_hung_exact_continuation_parent_cannot_create_late_continuation_receipt(self):
+        self.run_scenario("exact_lookup_timeout_continuation_parent")
+
+    def test_hung_exact_summary_lookup_releases_native_autocontinue_without_witness(self):
+        self.run_scenario("exact_lookup_timeout_autocontinue")
+
     def test_recovery_concurrent_transforms_read_and_deliver_once(self):
         self.run_scenario("recovery_concurrent")
 
@@ -885,6 +992,12 @@ class PluginMessageFallbackTests(unittest.TestCase):
 
     def test_todo_bridge_transports_bounded_original_for_canonical_redaction(self):
         self.run_scenario("todo_truncation_metadata")
+
+    def test_todo_freshness_uses_observed_human_identity_and_keeps_unknown_origins_explicit(self):
+        self.run_scenario("todo_user_binding")
+
+    def test_todo_waits_for_its_own_user_registration_without_adopting_a_newer_human(self):
+        self.run_scenario("todo_registration_order")
 
     def test_bridge_exit_zero_without_persisted_status_does_not_acknowledge(self):
         self.run_scenario("unacknowledged_bridge_status")

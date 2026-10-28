@@ -82,6 +82,19 @@ def main() -> int:
                 fail(f"{filename} image for {key} does not match lock: {image}")
 
     qdrant_image = str(critical["qdrant_server"]["image"])
+    monitor = critical["network_monitor_sing_box"]
+    monitor_build = (ROOT / monitor["build_file"]).read_text(encoding="utf-8")
+    for marker in (
+        f'FROM {monitor["builder_image"]}',
+        f'FROM {monitor["runtime_image"]}',
+        f'ADD --checksum=sha256:{monitor["archive_sha256"]} {monitor["archive_url"]}',
+        f'"repository":"{monitor["repository"]}"',
+        f'"revision":"{monitor["revision"]}"',
+        'RUN --network=none go test',
+        'go mod verify',
+    ):
+        if marker not in monitor_build:
+            fail("network monitor source/build identity does not match the reviewed lock")
     qdrant_default = f"image: ${{AWOKI_QDRANT_IMAGE:-{qdrant_image}}}"
     for filename in ("docker-compose.yml", "docker-compose.opencode.yml"):
         text = (ROOT / filename).read_text(encoding="utf-8")

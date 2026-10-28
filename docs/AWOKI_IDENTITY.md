@@ -1,7 +1,7 @@
 # Awoki Identity — Dense Maintainer / Future-Context Brief
 
 **Release baseline:** v0.2.1
-**Harness version:** 10.23
+**Harness version:** 10.25
 **Current phase:** stabilization, real-work usefulness evaluation, simplification before further feature expansion
 
 This file is intentionally dense. It is for maintainers, future ChatGPT/OpenCode contexts, reviewers, and contributors who need to reconstruct Awoki's identity quickly without rereading the whole repository. It is **not** intended to be injected wholesale into every model turn.

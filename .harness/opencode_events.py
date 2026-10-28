@@ -353,9 +353,11 @@ def checkpoint_session(
     }
 
 
-def sync_todos(root: Path, session_id: str, todos: list[Any], *, todos_omitted: int = 0) -> dict[str, Any]:
+def sync_todos(root: Path, session_id: str, todos: list[Any], *, todos_omitted: int = 0,
+               source_user_message_id: str = "") -> dict[str, Any]:
     """Persist a bounded OpenCode TODO projection outside conversational context."""
-    return work_ledger.sync_todos(root, session_id, todos, todos_omitted=todos_omitted)
+    return work_ledger.sync_todos(root, session_id, todos, todos_omitted=todos_omitted,
+                                  source_user_message_id=source_user_message_id)
 
 
 def mark_user_turn(root: Path, session_id: str, *, message_id: str = "") -> dict[str, Any]:
@@ -807,7 +809,8 @@ def main(argv: list[str] | None = None) -> int:
             payload = {}
         todos = payload.get("todos") if isinstance(payload, dict) else None
         result = sync_todos(root, args.session_id, todos,
-                            todos_omitted=payload.get("todos_omitted", 0) if isinstance(payload, dict) else 0)
+                            todos_omitted=payload.get("todos_omitted", 0) if isinstance(payload, dict) else 0,
+                            source_user_message_id=payload.get("source_user_message_id", "") if isinstance(payload, dict) else "")
     elif args.command == "user-turn":
         result = mark_user_turn(root, args.session_id, message_id=args.message_id)
     elif args.command == "agent-turn-terminal":

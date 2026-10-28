@@ -146,7 +146,7 @@ def validate_launcher() -> None:
     assert "AWOKI_QDRANT_WAIT_SERVICE=awoki-opencode-ssh" in script, "SSH launcher must probe Qdrant from the OpenCode Docker network"
     assert '"$ROOT/.harness/bin/wait-qdrant"' in script, "SSH launcher must gate startup through wait-qdrant"
     assert 'PROBE_SERVICE="${AWOKI_QDRANT_WAIT_SERVICE:-}"' in wait_qdrant, "Qdrant readiness helper must support an explicit Docker-network probe service"
-    assert 'docker compose -f "$COMPOSE_FILE" run' in wait_qdrant, "Qdrant readiness helper must probe through Compose networking"
+    assert '"$COMPOSE_CMD" -f "$COMPOSE_FILE" run' in wait_qdrant, "Qdrant readiness helper must probe through profile-aware Compose networking"
     assert "    -T" in wait_qdrant, "Qdrant readiness Compose probe must disable TTY allocation when Python is supplied over stdin"
     assert "http://qdrant:6333" in wait_qdrant, "Qdrant readiness helper must use the internal Docker service endpoint"
     assert "AWOKI_QDRANT_HOST_URL" in wait_qdrant, "Qdrant readiness helper must retain host-mode fallback"
@@ -727,7 +727,7 @@ def main() -> None:
     phony_line = next(line for line in makefile.splitlines() if line.startswith(".PHONY:"))
     for target in ("runtime-config", "embedding-benchmark", "reranker-benchmark"):
         assert target in phony_line, f"runtime diagnostic target must be phony: {target}"
-    assert "docker compose -f docker-compose.opencode.yml exec -T -u op awoki-opencode-ssh" in makefile, "runtime diagnostics must work from the host by entering the running SSH container"
+    assert ".harness/bin/awoki-compose -f docker-compose.opencode.yml exec -T -u op awoki-opencode-ssh" in makefile, "runtime diagnostics must work from the host through the selected Compose profile"
     open_lavish = (ROOT / "open-lavish.sh").read_text(encoding="utf-8")
     assert "AWOKI_LAVISH_PORT" in open_lavish and "awk -F=" in open_lavish, "open-lavish must resolve custom Compose .env port without requiring ambient shell export"
     assert 'source "$ROOT/.env"' not in open_lavish and '. "$ROOT/.env"' not in open_lavish, "open-lavish must not execute arbitrary .env shell content"

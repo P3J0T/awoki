@@ -61,6 +61,8 @@ image record in `/usr/local/share/awoki/opencode-runtime.json`.
 
 ## Network paths
 
+The [network monitor](NETWORK_MONITOR.md) is on by default and adds a shared network namespace, transparent TCP 80/443 proxying and bounded metadata logs. An explicitly saved off setting is preserved. Follow the documented stop/configure/start workflow to change modes or upgrade an existing unmonitored runtime.
+
 Inside the container:
 
 ```text

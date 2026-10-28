@@ -1,6 +1,6 @@
 PYTHON ?= python3
 
-.PHONY: doctor continuity-doctor dependencies-check dev-preflight install-interactive init layout require-init maintenance-check validate validate-runtime code-search-eval code-search-eval-runtime install install-opencode-ssh opencode-ssh opencode-recreate docker-build docker-up docker-down docker-smoke opencode-ssh-build opencode-ssh-up opencode-ssh-down opencode-ssh-shell opencode-ssh-client-check opencode-web-password ai-config-compile ai-configure ai-model-add ai-key-update ai-config-test opencode-user-config-check opencode-config-reload opencode-auth opencode-runtime-check runtime-config embedding-benchmark reranker-benchmark mcp-local mcp-docker mcp-auto index index-local index-vector index-vector-local burp-status burp-tools burp-validate backup-portable backup-full backup-verify backup-inspect restore test clean package
+.PHONY: doctor continuity-doctor dependencies-check dev-preflight install-interactive init layout require-init maintenance-check validate validate-runtime network-monitor-config-check code-search-eval code-search-eval-runtime install install-opencode-ssh opencode-ssh opencode-recreate docker-build docker-up docker-down docker-smoke opencode-ssh-build opencode-ssh-up opencode-ssh-down opencode-ssh-shell opencode-ssh-client-check opencode-web-password ai-config-compile ai-configure ai-model-add ai-key-update ai-config-test opencode-user-config-check opencode-config-reload opencode-auth opencode-runtime-check runtime-config embedding-benchmark reranker-benchmark mcp-local mcp-docker mcp-auto index index-local index-vector index-vector-local burp-status burp-tools burp-validate backup-portable backup-full backup-verify backup-inspect restore test clean package
 
 BACKUP_DIR ?= ../awoki-backups
 BACKUP ?=
@@ -60,6 +60,7 @@ validate:
 	fi
 	.harness/bin/code-search-eval-check
 	bash -n \
+		.harness/bin/awoki-compose \
 		.harness/bin/mcp-docker \
 		.harness/bin/mcp-local \
 		.harness/bin/mcp-auto \
@@ -96,7 +97,11 @@ validate:
 		.harness/bin/opencode-runtime-compat-check \
 		run-opencode.sh \
 		open-lavish.sh
-	@if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then docker compose config >/dev/null && docker compose -f docker-compose.opencode.yml config >/dev/null; else echo "docker compose not available; skipping compose config validation"; fi
+	@if command -v docker >/dev/null 2>&1 && .harness/bin/awoki-compose version >/dev/null 2>&1; then .harness/bin/awoki-compose config >/dev/null && .harness/bin/awoki-compose -f docker-compose.opencode.yml config >/dev/null; else echo "Docker Compose not available; skipping compose config validation"; fi
+
+network-monitor-config-check:
+	@bash -o pipefail -c 'AWOKI_NETWORK_MONITOR=1 .harness/bin/awoki-compose -f docker-compose.yml config --format json | $(PYTHON) .harness/check_network_monitor_compose.py --workload awoki-mcp'
+	@bash -o pipefail -c 'AWOKI_NETWORK_MONITOR=1 .harness/bin/awoki-compose -f docker-compose.opencode.yml config --format json | $(PYTHON) .harness/check_network_monitor_compose.py --workload awoki-opencode-ssh'
 
 validate-runtime: validate
 	@command -v rg >/dev/null 2>&1 || (echo "runtime validation requires ripgrep (rg)" >&2; exit 2)
@@ -130,32 +135,32 @@ opencode-recreate:
 
 
 docker-build:
-	docker compose build awoki-mcp
+	@set -- awoki-mcp; if [ "$$(.harness/bin/awoki-compose --monitor-enabled)" = 1 ]; then set -- "$$@" awoki-netmon; fi; .harness/bin/awoki-compose build "$$@"
 
 docker-up: maintenance-check
 	.harness/bin/prepare-qdrant-storage docker-compose.yml
-	docker compose up -d qdrant
+	.harness/bin/awoki-compose up -d qdrant
 	.harness/bin/wait-qdrant
 
 
 docker-smoke: docker-up
-	docker compose run --rm -e AWOKI_RERANK_ENABLED=0 awoki-mcp .harness/bin/code-parser-check
-	docker compose run --rm -e AWOKI_RERANK_ENABLED=0 awoki-mcp python -c "import sys; sys.path.insert(0, '.harness'); from harness_core import harness_status; import rag_backend; print(harness_status()); print(rag_backend.embedding_profile())"
+	.harness/bin/awoki-compose run --rm -e AWOKI_RERANK_ENABLED=0 awoki-mcp .harness/bin/code-parser-check
+	.harness/bin/awoki-compose run --rm -e AWOKI_RERANK_ENABLED=0 awoki-mcp python -c "import sys; sys.path.insert(0, '.harness'); from harness_core import harness_status; import rag_backend; print(harness_status()); print(rag_backend.embedding_profile())"
 
 docker-down:
-	docker compose down
-	docker compose -f docker-compose.opencode.yml down 2>/dev/null || true
+	.harness/bin/awoki-compose down
+	.harness/bin/awoki-compose -f docker-compose.opencode.yml down 2>/dev/null || true
 
 opencode-ssh-build:
 	@case "$(OPENCODE_INSTALL_MODE)" in latest|safe) ;; *) echo "OPENCODE_INSTALL_MODE must be latest or safe" >&2; exit 2;; esac
 	@if [ "$(OPENCODE_INSTALL_MODE)" = safe ] && [ -z "$(OPENCODE_SAFE_VERSION)" ]; then echo "safe mode requires OPENCODE_SAFE_VERSION=<exact version>" >&2; exit 2; fi
-	AWOKI_OPENCODE_INSTALL_MODE="$(OPENCODE_INSTALL_MODE)" AWOKI_OPENCODE_SAFE_VERSION="$(OPENCODE_SAFE_VERSION)" AWOKI_OPENCODE_RESOLVE_TOKEN="$$(date -u +%Y%m%dT%H%M%S)-$$$$" docker compose -f docker-compose.opencode.yml build awoki-opencode-ssh
+	@set -- awoki-opencode-ssh; if [ "$$(.harness/bin/awoki-compose --monitor-enabled)" = 1 ]; then set -- "$$@" awoki-netmon; fi; AWOKI_OPENCODE_INSTALL_MODE="$(OPENCODE_INSTALL_MODE)" AWOKI_OPENCODE_SAFE_VERSION="$(OPENCODE_SAFE_VERSION)" AWOKI_OPENCODE_RESOLVE_TOKEN="$$(date -u +%Y%m%dT%H%M%S)-$$$$" .harness/bin/awoki-compose -f docker-compose.opencode.yml build "$$@"
 
 opencode-ssh-up: require-init
 	.harness/bin/run-opencode-ssh
 
 opencode-ssh-down:
-	docker compose -f docker-compose.opencode.yml down
+	.harness/bin/awoki-compose -f docker-compose.opencode.yml down
 
 opencode-ssh-shell:
 	ssh -i "$(CURDIR)/.ssh-container/id_ed25519" -o IdentitiesOnly=yes -o UserKnownHostsFile="$(CURDIR)/.ssh-container/known_hosts" -o StrictHostKeyChecking=accept-new -p $${AWOKI_OPENCODE_SSH_PORT:-2222} op@127.0.0.1
@@ -185,39 +190,39 @@ opencode-user-config-check:
 	@.harness/bin/opencode-user-config-check
 
 opencode-config-reload: opencode-user-config-check
-	@set -eu; runtime_ids="$$(docker compose -f docker-compose.opencode.yml ps -q awoki-opencode-ssh 2>/dev/null)" || { \
+	@set -eu; runtime_ids="$$(.harness/bin/awoki-compose -f docker-compose.opencode.yml ps -q awoki-opencode-ssh 2>/dev/null)" || { \
 		echo "[awoki] cannot query Docker runtime state; reload is not confirmed." >&2; exit 2; }; \
 	if [ -z "$$runtime_ids" ]; then \
 		echo "[awoki] OpenCode user config is valid; runtime is not running, so the next start will load it."; \
 	else \
-		docker compose -f docker-compose.opencode.yml exec -T -u op \
+		.harness/bin/awoki-compose -f docker-compose.opencode.yml exec -T -u op \
 			-e HOME=/home/op -e OPENCODE_CONFIG_DIR=/awoki/.opencode \
 			awoki-opencode-ssh opencode debug config >/dev/null; \
 		echo "[awoki] restarting OpenCode SSH/Web service to reload user provider/model configuration..."; \
-		docker compose -f docker-compose.opencode.yml restart awoki-opencode-ssh; \
+		.harness/bin/awoki-compose -f docker-compose.opencode.yml restart awoki-opencode-ssh; \
 		.harness/bin/run-opencode-ssh; \
-		docker compose -f docker-compose.opencode.yml exec -T -u op \
+		.harness/bin/awoki-compose -f docker-compose.opencode.yml exec -T -u op \
 			-e HOME=/home/op -e OPENCODE_CONFIG_DIR=/awoki/.opencode \
 			awoki-opencode-ssh opencode debug config >/dev/null; \
 		$(MAKE) opencode-runtime-check; \
 	fi
 
 opencode-auth:
-	docker compose -f docker-compose.opencode.yml exec -u op \
+	.harness/bin/awoki-compose -f docker-compose.opencode.yml exec -u op \
 		-e HOME=/home/op -e OPENCODE_CONFIG_DIR=/awoki/.opencode \
 		awoki-opencode-ssh opencode auth login
 	@$(MAKE) opencode-config-reload
 
 opencode-runtime-check:
-	@docker compose -f docker-compose.opencode.yml exec -T -u root awoki-opencode-ssh \
+	@.harness/bin/awoki-compose -f docker-compose.opencode.yml exec -T -u root awoki-opencode-ssh \
 		/awoki/.harness/bin/awoki-runtime-snapshot >/dev/null
-	docker compose -f docker-compose.opencode.yml exec -T -u op awoki-opencode-ssh \
+	.harness/bin/awoki-compose -f docker-compose.opencode.yml exec -T -u op awoki-opencode-ssh \
 		/awoki/.harness/bin/opencode-runtime-compat-check
-	@docker compose -f docker-compose.opencode.yml exec -T -u op awoki-opencode-ssh bash -lc '\
+	@.harness/bin/awoki-compose -f docker-compose.opencode.yml exec -T -u op awoki-opencode-ssh bash -lc '\
 		case "$${AWOKI_OPENCODE_WEB_ENABLED:-1}" in 1|true|TRUE|yes|YES|on|ON) \
 		  /awoki/.harness/bin/opencode-web-health --url "http://127.0.0.1:$${AWOKI_OPENCODE_WEB_PORT:-4096}" --username "$${AWOKI_OPENCODE_WEB_USERNAME:-opencode}" --password-file /run/awoki/opencode-web-password ;; \
 		esac'
-	docker compose -f docker-compose.opencode.yml exec -T -u op awoki-opencode-ssh \
+	.harness/bin/awoki-compose -f docker-compose.opencode.yml exec -T -u op awoki-opencode-ssh \
 		/awoki/.harness/bin/awoki-runtime-env --profile qdrant -- bash -lc 'set -euo pipefail; \
 			test "$${AWOKI_ROOT:-}" = /awoki; \
 			test "$${AWOKI_MODE:-}" = container-opencode; \
@@ -229,8 +234,8 @@ opencode-runtime-check:
 runtime-config:
 	@if [ -r /run/awoki/runtime.env ] && [ -x .harness/bin/awoki-runtime-env ]; then \
 		.harness/bin/awoki-runtime-env --print-config; \
-	elif command -v docker >/dev/null 2>&1 && docker compose -f docker-compose.opencode.yml ps -q awoki-opencode-ssh 2>/dev/null | grep -q .; then \
-		docker compose -f docker-compose.opencode.yml exec -T -u op awoki-opencode-ssh /awoki/.harness/bin/awoki-runtime-env --print-config; \
+	elif command -v docker >/dev/null 2>&1 && .harness/bin/awoki-compose -f docker-compose.opencode.yml ps -q awoki-opencode-ssh 2>/dev/null | grep -q .; then \
+		.harness/bin/awoki-compose -f docker-compose.opencode.yml exec -T -u op awoki-opencode-ssh /awoki/.harness/bin/awoki-runtime-env --print-config; \
 	else \
 		echo "Awoki SSH runtime is unavailable. Start it with: make opencode-ssh-up" >&2; exit 2; \
 	fi
@@ -238,8 +243,8 @@ runtime-config:
 embedding-benchmark:
 	@if [ -r /run/awoki/runtime.env ] && [ -x .harness/bin/awoki-runtime-env ]; then \
 		.harness/bin/awoki-runtime-env --profile retrieval -- .harness/bin/embedding-benchmark $(EMBEDDING_BENCHMARK_ARGS); \
-	elif command -v docker >/dev/null 2>&1 && docker compose -f docker-compose.opencode.yml ps -q awoki-opencode-ssh 2>/dev/null | grep -q .; then \
-		docker compose -f docker-compose.opencode.yml exec -T -u op awoki-opencode-ssh /awoki/.harness/bin/awoki-runtime-env --profile retrieval -- /awoki/.harness/bin/embedding-benchmark $(EMBEDDING_BENCHMARK_ARGS); \
+	elif command -v docker >/dev/null 2>&1 && .harness/bin/awoki-compose -f docker-compose.opencode.yml ps -q awoki-opencode-ssh 2>/dev/null | grep -q .; then \
+		.harness/bin/awoki-compose -f docker-compose.opencode.yml exec -T -u op awoki-opencode-ssh /awoki/.harness/bin/awoki-runtime-env --profile retrieval -- /awoki/.harness/bin/embedding-benchmark $(EMBEDDING_BENCHMARK_ARGS); \
 	else \
 		echo "Awoki SSH runtime is unavailable. Start it with: make opencode-ssh-up" >&2; exit 2; \
 	fi
@@ -247,8 +252,8 @@ embedding-benchmark:
 reranker-benchmark:
 	@if [ -r /run/awoki/runtime.env ] && [ -x .harness/bin/awoki-runtime-env ]; then \
 		.harness/bin/awoki-runtime-env --profile retrieval -- .harness/bin/reranker-benchmark $(RERANKER_BENCHMARK_ARGS); \
-	elif command -v docker >/dev/null 2>&1 && docker compose -f docker-compose.opencode.yml ps -q awoki-opencode-ssh 2>/dev/null | grep -q .; then \
-		docker compose -f docker-compose.opencode.yml exec -T -u op awoki-opencode-ssh /awoki/.harness/bin/awoki-runtime-env --profile retrieval -- /awoki/.harness/bin/reranker-benchmark $(RERANKER_BENCHMARK_ARGS); \
+	elif command -v docker >/dev/null 2>&1 && .harness/bin/awoki-compose -f docker-compose.opencode.yml ps -q awoki-opencode-ssh 2>/dev/null | grep -q .; then \
+		.harness/bin/awoki-compose -f docker-compose.opencode.yml exec -T -u op awoki-opencode-ssh /awoki/.harness/bin/awoki-runtime-env --profile retrieval -- /awoki/.harness/bin/reranker-benchmark $(RERANKER_BENCHMARK_ARGS); \
 	else \
 		echo "Awoki SSH runtime is unavailable. Start it with: make opencode-ssh-up" >&2; exit 2; \
 	fi
@@ -264,10 +269,10 @@ mcp-auto:
 
 # Docker-first indexing. Use these unless you intentionally installed local Python deps.
 index: maintenance-check
-	docker compose run --rm awoki-mcp python -c "import sys; sys.path.insert(0, '.harness'); from harness_core import index_all; print(index_all(include_artifacts=True, include_code=False, include_qdrant=False))"
+	.harness/bin/awoki-compose run --rm awoki-mcp python -c "import sys; sys.path.insert(0, '.harness'); from harness_core import index_all; print(index_all(include_artifacts=True, include_code=False, include_qdrant=False))"
 
 index-vector: docker-up
-	docker compose run --rm awoki-mcp python -c "import sys; sys.path.insert(0, '.harness'); from harness_core import index_all; print(index_all(include_artifacts=True, include_code=False, include_qdrant=True))"
+	.harness/bin/awoki-compose run --rm awoki-mcp python -c "import sys; sys.path.insert(0, '.harness'); from harness_core import index_all; print(index_all(include_artifacts=True, include_code=False, include_qdrant=True))"
 
 index-local: maintenance-check
 	$(PYTHON) -c "import sys; sys.path.insert(0, '.harness'); from harness_core import index_all; print(index_all(include_artifacts=True, include_code=False, include_qdrant=False))"
@@ -297,13 +302,13 @@ restore:
 	.harness/bin/awoki-backup restore "$(BACKUP)" $(restore_flags)
 
 burp-status: maintenance-check
-	docker compose run --rm awoki-mcp python .harness/integrations/burp/awoki_burp.py status
+	.harness/bin/awoki-compose run --rm awoki-mcp python .harness/integrations/burp/awoki_burp.py status
 
 burp-tools: maintenance-check
-	docker compose run --rm awoki-mcp python .harness/integrations/burp/awoki_burp.py tools --save
+	.harness/bin/awoki-compose run --rm awoki-mcp python .harness/integrations/burp/awoki_burp.py tools --save
 
 burp-validate: maintenance-check
-	docker compose run --rm awoki-mcp python .harness/integrations/burp/awoki_burp.py validate
+	.harness/bin/awoki-compose run --rm awoki-mcp python .harness/integrations/burp/awoki_burp.py validate
 
 test:
 	$(PYTHON) -m unittest discover -s .harness/tests -p 'test_*.py'

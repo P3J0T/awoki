@@ -1,14 +1,84 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+COMPOSE_CMD="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/awoki-compose"
+
 ROOT="${AWOKI_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 TIMEOUT="${AWOKI_QDRANT_WAIT_SECONDS:-90}"
 COMPOSE_FILE="${AWOKI_QDRANT_WAIT_COMPOSE_FILE:-}"
 PROBE_SERVICE="${AWOKI_QDRANT_WAIT_SERVICE:-}"
+[[ "$TIMEOUT" =~ ^[1-9][0-9]{0,5}$ ]] || {
+  echo '[awoki] AWOKI_QDRANT_WAIT_SECONDS must be a positive integer below 1000000' >&2
+  exit 2
+}
 
-# OpenCode-over-SSH consumes Qdrant through the internal Compose network. When
-# the caller provides both a Compose file and a probe service, verify exactly
-# that path instead of depending on optional host-port publication.
+# Share readiness semantics across host and Docker paths. The main thread owns
+# the total deadline: slow DNS or trickled response headers cannot extend it.
+HTTP_PROBE="$(cat <<'PY'
+import queue
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+timeout = int(sys.argv[1])
+base = (sys.argv[2] if len(sys.argv) > 2 else "http://qdrant:6333").rstrip("/")
+deadline = time.monotonic() + timeout
+result = queue.Queue(maxsize=1)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, message, headers, new_url):
+        return None
+
+
+# This is a direct dependency probe, unaffected by an inherited HTTP_PROXY.
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+
+def status(path):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    try:
+        with opener.open(base + path, timeout=min(3.0, remaining)) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        error.close()
+        return error.code
+    except Exception:
+        return None
+
+
+def wait_ready():
+    next_notice = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        code = status("/readyz")
+        # Old releases can lack this endpoint. Explicit unready/auth/server
+        # errors and redirects must never be rescued by a successful root page.
+        if code in (404, 405):
+            code = status("/")
+        if code is not None and 200 <= code < 300 and time.monotonic() < deadline:
+            result.put(True)
+            return
+        now = time.monotonic()
+        if now >= next_notice:
+            print(f"[awoki] still waiting for qdrant ({max(0, int(deadline - now))}s remaining)", file=sys.stderr)
+            next_notice = now + 10
+        time.sleep(min(2.0, max(0, deadline - time.monotonic())))
+
+
+threading.Thread(target=wait_ready, daemon=True).start()
+try:
+    result.get(timeout=max(0, deadline - time.monotonic()))
+except queue.Empty:
+    raise SystemExit(1)
+raise SystemExit(0)
+PY
+)"
+
+# The caller's probe service verifies the same Docker DNS/namespace as its app.
 if [[ -n "$COMPOSE_FILE" || -n "$PROBE_SERVICE" ]]; then
   [[ -n "$COMPOSE_FILE" ]] || {
     echo "[awoki] AWOKI_QDRANT_WAIT_COMPOSE_FILE is required for Docker-network readiness" >&2
@@ -18,17 +88,12 @@ if [[ -n "$COMPOSE_FILE" || -n "$PROBE_SERVICE" ]]; then
     echo "[awoki] AWOKI_QDRANT_WAIT_SERVICE is required for Docker-network readiness" >&2
     exit 2
   }
-
-  case "$COMPOSE_FILE" in
-    /*) ;;
-    *) COMPOSE_FILE="$ROOT/$COMPOSE_FILE" ;;
-  esac
-
+  case "$COMPOSE_FILE" in /*) ;; *) COMPOSE_FILE="$ROOT/$COMPOSE_FILE" ;; esac
   command -v docker >/dev/null 2>&1 || {
     echo "[awoki] docker is unavailable while waiting for Qdrant" >&2
     exit 1
   }
-  docker compose version >/dev/null 2>&1 || {
+  "$COMPOSE_CMD" version >/dev/null 2>&1 || {
     echo "[awoki] docker compose is unavailable while waiting for Qdrant" >&2
     exit 1
   }
@@ -36,99 +101,60 @@ if [[ -n "$COMPOSE_FILE" || -n "$PROBE_SERVICE" ]]; then
     echo "[awoki] compose file does not exist: $COMPOSE_FILE" >&2
     exit 1
   }
-
   echo "[awoki] waiting for qdrant on the internal Docker network (timeout ${TIMEOUT}s)" >&2
-
-  if docker compose -f "$COMPOSE_FILE" run \
-    -T \
-    --rm \
-    --no-deps \
-    --entrypoint python3 \
-    "$PROBE_SERVICE" \
-    - "$TIMEOUT" <<'PY'
-import sys
-import time
-import urllib.request
-
-timeout = int(sys.argv[1])
-deadline = time.monotonic() + timeout
-next_notice = time.monotonic() + 10
-base = "http://qdrant:6333"
-
-while time.monotonic() < deadline:
-    for path in ("/readyz", "/"):
-        try:
-            with urllib.request.urlopen(base + path, timeout=3) as response:
-                if 200 <= response.status < 500:
-                    raise SystemExit(0)
-        except Exception:
-            pass
-
-    now = time.monotonic()
-    if now >= next_notice:
-        remaining = max(0, int(deadline - now))
-        print(
-            f"[awoki] still waiting for qdrant on Docker network "
-            f"({remaining}s remaining)",
-            file=sys.stderr,
-        )
-        next_notice = now + 10
-    time.sleep(2)
-
-raise SystemExit(1)
-PY
+  if "$COMPOSE_CMD" -f "$COMPOSE_FILE" run \
+    -T --rm --no-deps --entrypoint python3 "$PROBE_SERVICE" \
+    - "$TIMEOUT" <<<"$HTTP_PROBE"
   then
     echo "[awoki] qdrant is ready on Docker network at http://qdrant:6333" >&2
     exit 0
   fi
-
   echo "[awoki] qdrant did not become ready on Docker network at http://qdrant:6333 within ${TIMEOUT}s" >&2
-  docker compose -f "$COMPOSE_FILE" logs --tail=100 qdrant >&2 || true
+  "$COMPOSE_CMD" -f "$COMPOSE_FILE" logs --tail=100 qdrant >&2 || true
   exit 1
 fi
 
-# Generic/host-mode fallback. This remains for the host OpenCode deployment and
-# explicit operator overrides; the SSH launcher above does not use this path.
 URL="${AWOKI_QDRANT_HOST_URL:-http://127.0.0.1:${AWOKI_QDRANT_HTTP_PORT:-6333}}"
-END=$((SECONDS + TIMEOUT))
-
-# Qdrant exposes /readyz on current releases. Fall back to / if needed.
-while (( SECONDS < END )); do
-  if command -v curl >/dev/null 2>&1; then
-    if curl -fsS "$URL/readyz" >/dev/null 2>&1 || curl -fsS "$URL/" >/dev/null 2>&1; then
-      echo "[awoki] qdrant is ready at $URL" >&2
-      exit 0
-    fi
-  elif command -v python3 >/dev/null 2>&1; then
-    if python3 - "$URL" <<'PY' >/dev/null 2>&1
-import sys, urllib.request
-base=sys.argv[1].rstrip('/')
-for path in ('/readyz','/'):
-    try:
-        with urllib.request.urlopen(base+path, timeout=2) as r:
-            if 200 <= r.status < 500:
-                sys.exit(0)
-    except Exception:
-        pass
-sys.exit(1)
-PY
-    then
-      echo "[awoki] qdrant is ready at $URL" >&2
-      exit 0
-    fi
-  else
-    host_port="${URL#http://}"
-    host_port="${host_port#https://}"
-    host="${host_port%%:*}"
-    port="${host_port#*:}"
-    port="${port%%/*}"
-    if (exec 3<>"/dev/tcp/$host/$port") >/dev/null 2>&1; then
-      echo "[awoki] qdrant TCP port is open at $host:$port" >&2
-      exit 0
-    fi
+if command -v python3 >/dev/null 2>&1; then
+  if python3 - "$TIMEOUT" "$URL" <<<"$HTTP_PROBE"; then
+    echo '[awoki] qdrant is ready at the configured host endpoint' >&2
+    exit 0
   fi
-  sleep 2
-done
+elif command -v curl >/dev/null 2>&1; then
+  # SECONDS can tick immediately after startup. Round upward so a boundary
+  # cannot remove almost the whole first second or prevent the legacy fallback.
+  END=$((SECONDS + TIMEOUT + 1))
+  host_status() {
+    local path="$1" remaining=$((END - SECONDS))
+    (( remaining > 0 )) || return 1
+    (( remaining <= 3 )) || remaining=3
+    curl -q -sS --noproxy '*' --connect-timeout "$remaining" --max-time "$remaining" \
+      --output /dev/null --write-out '%{http_code}' "${URL%/}$path" 2>/dev/null
+  }
+  while (( SECONDS < END )); do
+    code="$(host_status /readyz)" || code=""
+    if [[ "$code" == 404 || "$code" == 405 ]]; then
+      code="$(host_status /)" || code=""
+    fi
+    # Curl already enforced this request's duration. Bash SECONDS changes at
+    # whole-second boundaries, possibly shortly after startup; checking it
+    # again would reject an otherwise timely successful response. The curl-only
+    # fallback uses a coarse whole-second budget with rounding allowance; the
+    # Python path above uses a precise monotonic deadline.
+    if [[ "$code" =~ ^2[0-9][0-9]$ ]]; then
+      echo '[awoki] qdrant is ready at the configured host endpoint' >&2
+      exit 0
+    fi
+    remaining=$((END - SECONDS))
+    (( remaining > 0 )) || break
+    (( remaining <= 2 )) || remaining=2
+    sleep "$remaining"
+  done
+else
+  # A bare TCP connection cannot distinguish ready Qdrant from another listener.
+  echo '[awoki] python3 or curl is required to verify Qdrant HTTP readiness' >&2
+  exit 127
+fi
 
-echo "[awoki] qdrant did not become ready at $URL within ${TIMEOUT}s" >&2
+echo "[awoki] qdrant did not become ready at the configured host endpoint within ${TIMEOUT}s" >&2
 exit 1

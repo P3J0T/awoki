@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+COMPOSE_CMD="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/awoki-compose"
+
 ROOT="${AWOKI_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 cd "$ROOT"
 
@@ -68,11 +70,12 @@ or remove the line before recreating the runtime.
 WARN
 fi
 
-build=(docker compose -f docker-compose.opencode.yml build)
+build=("$COMPOSE_CMD" -f docker-compose.opencode.yml build)
 if (( NO_CACHE )); then
   build+=(--no-cache)
 fi
 build+=(awoki-opencode-ssh)
+if [[ "$("$COMPOSE_CMD" --monitor-enabled)" == 1 ]]; then build+=(awoki-netmon); fi
 resolve_token="$(date -u +%Y%m%dT%H%M%S)-$$"
 AWOKI_OPENCODE_INSTALL_MODE="$OPENCODE_INSTALL_MODE" \
 AWOKI_OPENCODE_SAFE_VERSION="$OPENCODE_SAFE_VERSION" \

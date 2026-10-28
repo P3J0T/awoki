@@ -40,6 +40,8 @@ If startup fails, fix that failure first; do not run `make opencode-runtime-chec
 
 See [INSTALL.txt](INSTALL.txt) for the complete installer, ZIP, VS Code and troubleshooting paths.
 
+[Network monitoring](docs/NETWORK_MONITOR.md) is on by default for Awoki's Docker launchers. It routes TCP 80/443 through sing-box and records connection activity without adding destination blocks. An explicitly saved off setting is preserved; the guide covers status, logs and disabling it.
+
 ## Upgrade with a backup
 
 Run on the **host in your existing checkout**, not inside `/awoki`. Finish active work and stop host-local OpenCode/MCP processes first. The backup command below stops this installation's Compose services and leaves them stopped until recreation.

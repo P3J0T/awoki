@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# The only selection point for the default-on network monitor. Never source .env:
+# Docker Compose still owns its ordinary interpolation and secret handling.
+ROOT="${AWOKI_ROOT:-$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)}"
+# Explicit saved choices and shell overrides take precedence, including off.
+# Reads/status must not persist the default or overwrite operator settings.
+mode=monitor
+if [[ -n "${AWOKI_NETWORK_MONITOR+x}" ]]; then
+  case "$AWOKI_NETWORK_MONITOR" in
+    1) mode=monitor ;;
+    0) mode=off ;;
+    *) echo '[awoki] AWOKI_NETWORK_MONITOR must be 0 or 1' >&2; exit 2 ;;
+  esac
+elif [[ -L "$ROOT/.network-monitor" || -L "$ROOT/.network-monitor/mode" ]]; then
+  echo '[awoki] network monitor mode must not use symlinks' >&2; exit 2
+elif [[ -e "$ROOT/.network-monitor/mode" ]]; then
+  [[ -f "$ROOT/.network-monitor/mode" && ! -L "$ROOT/.network-monitor/mode" ]] || {
+    echo '[awoki] network monitor mode must be a regular file' >&2; exit 2;
+  }
+  [[ "$(wc -c < "$ROOT/.network-monitor/mode")" -le 64 ]] || {
+    echo '[awoki] network monitor mode file is too large' >&2; exit 2;
+  }
+  mode="$(cat "$ROOT/.network-monitor/mode")"
+  case "$mode" in
+    monitor|off) ;;
+    *) echo '[awoki] network monitor mode must contain monitor or off' >&2; exit 2 ;;
+  esac
+fi
+
+case "${1:-}" in
+  --monitor-mode) printf '%s\n' "$mode"; exit 0 ;;
+  --monitor-enabled) [[ "$mode" == monitor ]] && printf '1\n' || printf '0\n'; exit 0 ;;
+  --port-owner)
+    [[ $# == 2 ]] || exit 2
+    if [[ "$mode" == monitor && "$2" == awoki-opencode-ssh ]]; then
+      printf 'awoki-netns\n'
+    else
+      printf '%s\n' "$2"
+    fi
+    exit 0 ;;
+esac
+
+if [[ "$mode" == off || "${1:-}" == version ]]; then
+  exec docker compose "$@"
+fi
+
+# Apply our overlay last. Reject unknown/multiple base files rather than
+# accidentally changing a different project or allowing a later overlay to
+# restore independent workload networking.
+args=("$@")
+files=()
+index=0
+while (( index < ${#args[@]} )); do
+  arg="${args[$index]}"
+  case "$arg" in
+    -f|--file)
+      index=$((index + 1))
+      (( index < ${#args[@]} )) || { echo '[awoki] missing Compose file argument' >&2; exit 2; }
+      files+=("${args[$index]}") ;;
+    --file=*) files+=("${arg#--file=}") ;;
+    -p|--project-name|--project-directory|--env-file|--profile|--parallel|--progress|--ansi)
+      index=$((index + 1)) ;;
+    -*) ;;
+    *) break ;;
+  esac
+  index=$((index + 1))
+done
+
+prefix=()
+if (( ${#files[@]} == 0 )); then
+  [[ -z "${COMPOSE_FILE:-}" ]] || {
+    echo '[awoki] monitor mode requires an explicit supported -f file instead of COMPOSE_FILE' >&2; exit 2;
+  }
+  files=("$ROOT/docker-compose.yml")
+  prefix=(-f "${files[0]}")
+elif (( ${#files[@]} != 1 )); then
+  echo '[awoki] monitor mode supports one Awoki base Compose file; its monitor overlay is selected automatically' >&2
+  exit 2
+fi
+
+case "${files[0]##*/}" in
+  docker-compose.yml) overlay="$ROOT/docker-compose.netmon.yml"; workload=mcp ;;
+  docker-compose.opencode.yml) overlay="$ROOT/docker-compose.opencode.netmon.yml"; workload=opencode ;;
+  *) echo '[awoki] unsupported base Compose file for network monitor mode' >&2; exit 2 ;;
+esac
+[[ -f "$overlay" ]] || { echo "[awoki] missing monitor Compose overlay: $overlay" >&2; exit 2; }
+
+# !reset is required to remove the workload's inherited networks and ports.
+version="$(docker compose version --short)"
+if [[ "$version" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+  major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}" patch="${BASH_REMATCH[3]}"
+  if (( major < 2 || (major == 2 && (minor < 24 || (minor == 24 && patch < 4))) )); then
+    echo '[awoki] network monitor mode requires Docker Compose 2.24.4 or later' >&2; exit 2
+  fi
+else
+  echo '[awoki] could not determine Docker Compose version for network monitor mode' >&2; exit 2
+fi
+
+# Global Compose options must precede the subcommand. Keep each original
+# argument intact, including shell snippets passed to exec/run.
+global=()
+if (( ${#prefix[@]} > 0 )); then global+=("${prefix[@]}"); fi
+if (( index > 0 )); then global+=("${args[@]:0:$index}"); fi
+global+=(-f "$overlay")
+if (( index < ${#args[@]} )); then
+  case "${args[$index]}" in
+    up|run|create|start|restart)
+      # Validate the merged model without displaying interpolated environment
+      # values. Failure must stop startup, never fall back to the base model.
+      if [[ "$workload" == opencode ]]; then service=awoki-opencode-ssh; else service=awoki-mcp; fi
+      docker compose "${global[@]}" config --format json |
+        python3 "$(dirname -- "$0")/../check_network_monitor_compose.py" --workload "$service" >&2
+      # The two runtime variants have one namespace owner per Compose project.
+      # Never replace another variant's owner underneath running workloads.
+      existing_ids="$(docker compose "${global[@]}" ps -a -q awoki-netns awoki-netmon)"
+      for existing_id in $existing_ids; do
+        existing_workload="$(docker inspect -f '{{ index .Config.Labels "io.awoki.network_monitor.workload" }}' "$existing_id")"
+        if [[ "$existing_workload" != "$workload" ]]; then
+          echo "[awoki] monitor namespace belongs to a different or unrecognized runtime variant; stop its runtime first or use a distinct AWOKI_COMPOSE_PROJECT_NAME" >&2
+          exit 2
+        fi
+      done
+      ;;
+  esac
+  exec docker compose "${global[@]}" "${args[@]:$index}"
+fi
+exec docker compose "${global[@]}"

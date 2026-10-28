@@ -1,0 +1,68 @@
+# Selected by default by .harness/bin/awoki-compose unless off (Compose >= 2.24.4).
+services:
+  awoki-netns:
+    image: awoki-network-monitor:local
+    build:
+      context: .
+      dockerfile: Dockerfile.network-monitor
+    command: [python3, -c, "import signal, sys; signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); signal.pause()"]
+    restart: unless-stopped
+    labels:
+      io.awoki.runtime_instance_id: ${AWOKI_RUNTIME_INSTANCE_ID:-uninitialized}
+      io.awoki.network_monitor.workload: mcp
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    sysctls:
+      net.netfilter.nf_conntrack_acct: "1"
+    networks: [awoki-data, awoki-egress]
+
+  awoki-netmon:
+    image: awoki-network-monitor:local
+    build:
+      context: .
+      dockerfile: Dockerfile.network-monitor
+    restart: unless-stopped
+    labels:
+      io.awoki.runtime_instance_id: ${AWOKI_RUNTIME_INSTANCE_ID:-uninitialized}
+      io.awoki.network_monitor.workload: mcp
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW, SETUID, SETGID, KILL]
+    security_opt: [no-new-privileges:true]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      AWOKI_NETMON_WORKLOAD: mcp
+      AWOKI_NETMON_LOG_DIR: /var/log/awoki-network-monitor
+    volumes:
+      - awoki_network_monitor_logs:/var/log/awoki-network-monitor
+    healthcheck:
+      test: [CMD, python3, /opt/awoki-netmon/gateway.py, health]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+      start_period: 5s
+    network_mode: service:awoki-netns
+    depends_on:
+      awoki-netns:
+        condition: service_started
+        restart: true
+
+  awoki-mcp:
+    network_mode: service:awoki-netns
+    networks: !reset []
+    # Monitoring must preserve existing raw-socket diagnostics. Inherited
+    # NET_RAW/ALL drops still merge normally; this overlay never grants a cap.
+    cap_drop: [NET_ADMIN]
+    depends_on:
+      awoki-netns:
+        condition: service_started
+        restart: true
+      awoki-netmon:
+        condition: service_healthy
+        restart: true
+
+volumes:
+  awoki_network_monitor_logs:

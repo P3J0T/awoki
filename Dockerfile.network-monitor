@@ -1,0 +1,31 @@
+FROM golang:1.26.5-bookworm@sha256:53eeac89074db483fdf0ab3be1df32bf6e47562263d2d0d6baa7f26acb4957dd AS relay-build
+
+# The user's reviewed fork, not a moving branch or the upstream release image.
+ADD --checksum=sha256:84ab3e468bb78be15916b8b65ada80f5c58b6ac6a499c1589469f7bbe631ae48 https://codeload.github.com/P3J0T/sing-box/tar.gz/6d53d250a8ec1a1749e0ba74bdbf6554b3fd104b /tmp/sing-box.tar.gz
+WORKDIR /src
+RUN tar -xzf /tmp/sing-box.tar.gz --strip-components=1
+ENV CGO_ENABLED=0 GOTOOLCHAIN=local GOMAXPROCS=2 GOFLAGS=-mod=readonly
+RUN go mod download && go mod verify
+RUN --network=none go test -count=1 -timeout=120s ./common/sniff ./route/rule ./option \
+    && go build -p 2 -buildvcs=false -trimpath \
+       -ldflags='-s -w -buildid= -X github.com/sagernet/sing-box/constant.Version=dev-awoki-6d53d25' \
+       -o /sing-box ./cmd/sing-box
+
+FROM python:3.12-slim-bookworm@sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3a1509accc92a4e24a07258 AS runtime-base
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates conntrack iproute2 iptables util-linux \
+    && rm -rf /var/lib/apt/lists/*
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+COPY --from=relay-build /sing-box /usr/local/bin/sing-box
+COPY --from=relay-build /src/LICENSE /usr/local/share/licenses/sing-box/LICENSE
+LABEL io.awoki.sing_box_source="https://github.com/P3J0T/sing-box" \
+      io.awoki.sing_box_revision="6d53d250a8ec1a1749e0ba74bdbf6554b3fd104b" \
+      io.awoki.network_monitor="observe-only"
+RUN mkdir -p /opt/awoki-netmon /var/log/awoki-network-monitor /run/awoki-netmon \
+    && printf '%s\n' '{"repository":"https://github.com/P3J0T/sing-box","revision":"6d53d250a8ec1a1749e0ba74bdbf6554b3fd104b"}' > /usr/local/share/sing-box-source.json \
+    && /usr/local/bin/sing-box version > /usr/local/share/sing-box-version.txt \
+    && sha256sum /usr/local/bin/sing-box > /usr/local/share/sing-box-sha256.txt
+
+FROM runtime-base AS runtime
+COPY .harness/network_monitor/ /opt/awoki-netmon/
+CMD ["python3", "/opt/awoki-netmon/gateway.py", "run"]

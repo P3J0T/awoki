@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "updated_at": "2026-09-10",
+  "updated_at": "2026-10-18",
   "update_policy": "OpenCode resolves at image build according to the selected latest|safe policy; the resolved CLI/plugin/SDK versions are recorded inside the immutable image. Other critical runtime defaults remain reviewed here.",
   "critical_runtime": {
     "opencode_cli": {
@@ -70,6 +70,17 @@
         "Dockerfile.opencode"
       ],
       "pin_policy": "exact-toolchain"
+    },
+    "network_monitor_sing_box": {
+      "repository": "https://github.com/P3J0T/sing-box",
+      "revision": "6d53d250a8ec1a1749e0ba74bdbf6554b3fd104b",
+      "archive_url": "https://codeload.github.com/P3J0T/sing-box/tar.gz/6d53d250a8ec1a1749e0ba74bdbf6554b3fd104b",
+      "archive_sha256": "84ab3e468bb78be15916b8b65ada80f5c58b6ac6a499c1589469f7bbe631ae48",
+      "build_file": "Dockerfile.network-monitor",
+      "builder_image": "golang:1.26.5-bookworm@sha256:53eeac89074db483fdf0ab3be1df32bf6e47562263d2d0d6baa7f26acb4957dd",
+      "runtime_image": "python:3.12-slim-bookworm@sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3a1509accc92a4e24a07258",
+      "pin_policy": "exact-revision-archive-checksum-and-base-image-digests",
+      "compatibility_note": "Optional metadata-only observe profile. No TLS interception or ECH rejection; IPv4/IPv6 TCP 80/443 proxying when each family is available, other traffic direct. This does not change the OpenCode version contract."
     }
   },
   "python_requirements_source": "requirements.txt",

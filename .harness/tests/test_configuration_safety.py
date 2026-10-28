@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -209,19 +210,29 @@ class ConfigurationSafetyTests(unittest.TestCase):
         self.assertNotIn('prompt_value "Embedding deployment/model identity"', installer)
 
     def test_reload_does_not_report_success_when_docker_state_is_unavailable(self):
+        harness_bin = self.root / ".harness/bin"
+        harness_bin.mkdir(parents=True)
+        shutil.copy2(ROOT / ".harness/bin/awoki-compose", harness_bin / "awoki-compose")
         fake_bin = self.root / "bin"
         fake_bin.mkdir()
         docker = fake_bin / "docker"
-        docker.write_text('#!/bin/sh\nexit "${AWOKI_TEST_DOCKER_EXIT:-0}"\n')
+        log = self.root / "docker-calls.log"
+        docker.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$AWOKI_TEST_DOCKER_LOG"\nexit "${AWOKI_TEST_DOCKER_EXIT:-0}"\n')
         docker.chmod(0o755)
         for docker_exit, success in (("0", True), ("7", False)):
+            log.unlink(missing_ok=True)
             completed = subprocess.run(
                 ["/usr/bin/make", "-f", str(ROOT / "Makefile"), "-o", "opencode-user-config-check", "opencode-config-reload"],
                 cwd=self.root,
-                env={"PATH": str(fake_bin) + ":/usr/bin:/bin", "AWOKI_TEST_DOCKER_EXIT": docker_exit},
+                env={"PATH": str(fake_bin) + ":/usr/bin:/bin", "AWOKI_TEST_DOCKER_EXIT": docker_exit,
+                     "AWOKI_TEST_DOCKER_LOG": str(log), "AWOKI_NETWORK_MONITOR": "0"},
                 capture_output=True, text=True, timeout=10,
             )
             self.assertEqual(completed.returncode == 0, success, completed.stderr)
+            self.assertEqual(log.read_text().strip(), "compose -f docker-compose.opencode.yml ps -q awoki-opencode-ssh")
+            if not success:
+                self.assertIn("cannot query Docker runtime state", completed.stderr)
+                self.assertNotIn("next start will load it", completed.stdout)
 
 
 class EvidenceChronologyTests(unittest.TestCase):

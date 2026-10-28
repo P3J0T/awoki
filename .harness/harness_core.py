@@ -826,6 +826,7 @@ def _project_vector_is_current(pp: project_workspace.ProjectPaths) -> bool:
         qdrant.get("status") == "indexed"
         and manifest.get("document_set_hash")
         and qdrant.get("document_set_hash") == manifest.get("document_set_hash")
+        and project_workspace.indexed_generated_views_match(pp, manifest)
     )
 
 
@@ -1218,12 +1219,13 @@ def search_rag(query: str, scope: str = "project", include_global: bool = False,
             index_global(include_qdrant=False, paths=paths)
     project_hits: list[dict[str, Any]] = []
     global_hits: list[dict[str, Any]] = []
+    pp = project_workspace_path(paths, project_id=project_id, session_id=session_id or None) if project_id else None
+    project_vectors_current = pp is not None and _project_vector_is_current(pp)
     if scope in {"project", "all"} and project_id:
         project_fts = rag_backend.search_fts(project_fts_db(paths, project_id=project_id, session_id=session_id or None), query, scope="project", limit=limit)
-        pp = project_workspace_path(paths, project_id=project_id, session_id=session_id or None)
         project_vec = (
             rag_backend.search_qdrant(query, scope="project", project_id=project_id, limit=limit)
-            if pp is not None and _project_vector_is_current(pp)
+            if project_vectors_current
             else []
         )
         project_legacy = _legacy_hits_to_rag(search_records(query, [r for r in project_records(paths, session_id=session_id or None) if not _is_sensitive_record(r)], limit=limit))
@@ -1251,7 +1253,7 @@ def search_rag(query: str, scope: str = "project", include_global: bool = False,
         "retrieval": {
             "sqlite_fts": "enabled",
             "qdrant": {
-                "project_current": bool(project_id and project_workspace_path(paths, project_id=project_id, session_id=session_id or None) and _project_vector_is_current(project_workspace_path(paths, project_id=project_id, session_id=session_id or None))),
+                "project_current": project_vectors_current,
                 "global_current": _global_vector_is_current(paths),
                 "policy": "used_only_when_document_set_hash_matches",
             },
@@ -2024,7 +2026,7 @@ def project_capture(
                                     allow_sensitive_plaintext=allow_sensitive_plaintext, **item)
             results.append({key: saved[key] for key in (
                 "status", "id", "summary", "confidence", "uncertainty", "sources",
-                "supersedes", "reason", "capture_advice", "invalid_sources", "exact_index_sync", "source_binding", "preservation", "unavailable_ids",
+                "supersedes", "reason", "capture_advice", "capture_maintenance", "invalid_sources", "exact_index_sync", "source_binding", "preservation", "unavailable_ids",
             ) if key in saved})
         ok = all(row.get("status") in {"captured", "duplicate"} for row in results)
         return {"status": "captured" if ok else "partial", "project_id": project_id,
@@ -2569,9 +2571,10 @@ def project_search(
                 "memory_boundary": memory_recall.BOUNDARY}
     index_refresh = _ensure_project_exact_index_current(paths, project_id, session_id=session_id)
     project_fts = rag_backend.search_fts(project_fts_db(paths, project_id=project_id), query, scope="project", limit=limit)
+    project_vectors_current = _project_vector_is_current(pp)
     project_vec = (
         rag_backend.search_qdrant(query, scope="project", project_id=project_id, limit=limit)
-        if _project_vector_is_current(pp)
+        if project_vectors_current
         else []
     )
     project_fallback = _legacy_hits_to_rag(search_records(query, records.values(), limit=limit))
@@ -2611,7 +2614,7 @@ def project_search(
         "retrieval": {
             "sqlite_fts": True,
             "qdrant": {
-                "project_current": _project_vector_is_current(pp),
+                "project_current": project_vectors_current,
                 "global_current": _global_vector_is_current(paths),
                 "policy": "used_only_when_document_set_hash_matches",
             },

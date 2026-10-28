@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+COMPOSE_CMD="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/awoki-compose"
+
 ROOT="${AWOKI_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 COMPOSE_FILE="${1:-docker-compose.opencode.yml}"
 
@@ -51,7 +53,7 @@ docker compose version >/dev/null 2>&1 || fail "docker compose is unavailable"
 [[ -f "$COMPOSE_FILE" ]] || fail "compose file does not exist: $COMPOSE_FILE"
 
 qdrant_container_id() {
-  docker compose -f "$COMPOSE_FILE" ps -a -q qdrant 2>/dev/null | head -n 1
+  "$COMPOSE_CMD" -f "$COMPOSE_FILE" ps -a -q qdrant 2>/dev/null | head -n 1
 }
 
 container_running() {
@@ -128,7 +130,7 @@ if [[ "$LIVE_ONLY" == "1" ]]; then
   exit 0
 fi
 
-if ! docker compose -f "$COMPOSE_FILE" run --rm --no-deps \
+if ! "$COMPOSE_CMD" -f "$COMPOSE_FILE" run --rm --no-deps \
   --user 0:0 \
   --entrypoint /bin/sh \
   qdrant -ceu '

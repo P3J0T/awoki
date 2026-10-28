@@ -189,6 +189,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
   }
   const compactions = new Map<string, CompactionWitness>()
   const pendingUserChecks = new Map<string, Set<object>>()
+  const unknownTodoUsers = new Set<string>()
   const eventUserQueues = new Map<string, Promise<void>>()
   const eventUserEpochs = new Map<string, object>()
   const assistantTurns = new Map<string, AssistantTurnState>()
@@ -263,6 +264,26 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
     } catch (error) {
       await log("warn", "Awoki event bridge raised an error", { error: String(error) })
       return {}
+    } finally {
+      if (timeout) clearTimeout(timeout)
+    }
+  }
+
+  const readExactMessage = async (sid: string, mid: string) => {
+    const controller = new AbortController()
+    let timeout: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        client.session.message({path: {id: sid, messageID: mid}, query: {directory}, signal: controller.signal}),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(() => {
+            // Reject first even if a transport mishandles cancellation. A late
+            // response must not restore authority or keep the event queue stuck.
+            reject(new Error("Awoki exact message lookup timed out after 15 seconds"))
+            controller.abort()
+          }, 15_000)
+        }),
+      ])
     } finally {
       if (timeout) clearTimeout(timeout)
     }
@@ -395,6 +416,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
     if (prior) assistantTurns.delete(prior)
     latestAssistantBySession.delete(sid)
     latestUserBySession.set(sid, mid)
+    unknownTodoUsers.delete(sid)
     userPersistence.set(sid, {messageID: mid, attempts: 0, durable: false})
     await persistObservedUser(sid, mid)
   }
@@ -414,6 +436,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
     // real chat hooks and already-classified duplicate IDs remain fetch-free.
     if (info?.sessionID !== sid || info.role !== "user" || typeof info.id !== "string" || !info.id) {
       compactions.delete(sid)
+      unknownTodoUsers.add(sid)
       return
     }
     // Even a quickly resolved unknown/native event can race a recovery read.
@@ -431,7 +454,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
       if (eventUserEpochs.get(sid) !== epoch || seenUsersBySession.get(sid)?.has(info.id)) return
       let classified = false
       try {
-        const response = await client.session.message({path: {id: sid, messageID: info.id}, query: {directory}})
+        const response = await readExactMessage(sid, info.id)
         if (eventUserEpochs.get(sid) !== epoch) return
         const data = response?.data
         if (!data || data.info?.id !== info.id || data.info.sessionID !== sid || data.info.role !== "user"
@@ -453,7 +476,12 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
       } catch {
         // Unknown user provenance cannot authorize completion of the older human.
       } finally {
-        if (!classified && eventUserEpochs.get(sid) === epoch) compactions.delete(sid)
+        if (!classified && eventUserEpochs.get(sid) === epoch) {
+          compactions.delete(sid)
+          // Completing a failed lookup does not restore knowledge of which
+          // human owns subsequent TODOs. Wait for a newly classified human.
+          unknownTodoUsers.add(sid)
+        }
       }
     })()
     eventUserQueues.set(sid, queued)
@@ -524,7 +552,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
       && latestUserBySession.get(sid) === (user || undefined) && assistantTurns.get(mid) === state
     const lookup = (async () => {
       try {
-        const response = await client.session.message({ path: { id: sid, messageID: mid }, query: { directory } })
+        const response = await readExactMessage(sid, mid)
         const data = response?.data
         const info = data?.info
         if (!stillCurrent() || !info || info.id !== mid || info.sessionID !== sid || info.role !== "assistant"
@@ -539,9 +567,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
         if (info.summary === true && info.parentID !== user) {
           // Native compaction can have a synthetic user parent. Validate only
           // that exact identity; do not count it as a user turn or infer trigger.
-          const parentResponse = await client.session.message({
-            path: { id: sid, messageID: info.parentID }, query: { directory },
-          })
+          const parentResponse = await readExactMessage(sid, info.parentID)
           const parent = parentResponse?.data?.info
           if (!stillCurrent() || parent?.id !== info.parentID || parent.sessionID !== sid || parent.role !== "user") return
           summaryParentVerified = true
@@ -551,9 +577,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
           if (!witness?.compacted || witness.userMessageID !== user || !witness.summaryMessageID
               || !witness.markerMessageID || !Number.isFinite(witness.summaryCompletedAt) || (witness.parentMessageID && witness.parentMessageID !== info.parentID)
               || info.parentID === witness.markerMessageID || mid === witness.summaryMessageID) return
-          const parentResponse = await client.session.message({
-            path: {id: sid, messageID: info.parentID}, query: {directory},
-          })
+          const parentResponse = await readExactMessage(sid, info.parentID)
           const parentCreated = parentResponse?.data?.info?.time?.created
           const answerCreated = info.time?.created
           if (!stillCurrent() || compactions.get(sid) !== witness
@@ -1035,7 +1059,17 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
           return
         }
         recoveryEpochs.set(sid, {})
-        await runBridge(["todo-sync", "--session-id", sid], todos)
+        // Bind freshness when the native update is observed, not when its
+        // bridge write completes. An unclassified user or fresh plugin instance
+        // cannot supply a known observation-time human boundary. The native
+        // event itself does not identify the upstream tool invocation.
+        const sourceUserMessageID = pendingUserChecks.has(sid) || unknownTodoUsers.has(sid)
+          ? "" : latestUserBySession.get(sid) || ""
+        const registration = sourceUserMessageID ? userRegistrations.get(sid) : undefined
+        // A legitimate current-turn update may arrive while its human's durable
+        // registration is still pending. Later humans must not change this ID.
+        await registration
+        await runBridge(["todo-sync", "--session-id", sid], {...todos, source_user_message_id: sourceUserMessageID})
       } else if (event.type === "message.updated") {
         idleSessions.delete(sid)
         const role = messageRole(event)
@@ -1094,6 +1128,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
         recoveryEpochs.delete(sid)
         compactions.delete(sid)
         pendingUserChecks.delete(sid)
+        unknownTodoUsers.delete(sid)
         eventUserEpochs.delete(sid)
         eventUserQueues.delete(sid)
         clearTimer(sid)
@@ -1113,7 +1148,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
       try {
         // This native hook runs after the summary and before the synthetic user.
         // Bind its exact marker to the observed summary; no text is persisted.
-        const response = await client.session.message({path: {id: sid, messageID: summaryID}, query: {directory}})
+        const response = await readExactMessage(sid, summaryID)
         const info = response?.data?.info
         if (compactions.get(sid) !== witness || latestUserBySession.get(sid) !== witness.userMessageID
             || latestAssistantBySession.get(sid) !== summaryID || pendingUserChecks.has(sid)

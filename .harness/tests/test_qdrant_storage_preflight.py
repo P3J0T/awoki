@@ -38,7 +38,7 @@ class QdrantStoragePreflightTests(unittest.TestCase):
             #!/usr/bin/env bash
             set -euo pipefail
             echo "$*" >> "$FAKE_DOCKER_LOG"
-            if [[ "${1:-}" == "compose" && "${2:-}" == "version" ]]; then exit 0; fi
+            if [[ "${1:-}" == "compose" && "${2:-}" == "version" ]]; then echo 2.34.0; exit 0; fi
             if [[ "${1:-}" == "compose" && "$*" == *" ps -a -q qdrant"* ]]; then echo fake-qdrant; exit 0; fi
             if [[ "${1:-}" == "inspect" ]]; then
               template="${3:-}"
@@ -63,6 +63,8 @@ class QdrantStoragePreflightTests(unittest.TestCase):
         env['FAKE_QDRANT_WORKDIR'] = working_dir or str(root)
         env['FAKE_QDRANT_MOUNT'] = str(root / 'data' / 'qdrant')
         env['FAKE_DOCKER_EXEC_STATUS'] = str(exec_status)
+        # These storage-identity fixtures model the explicit unmonitored profile.
+        env['AWOKI_NETWORK_MONITOR'] = '0'
         return env, compose, log
 
     def test_live_probe_checks_actual_running_qdrant_container(self):
@@ -94,7 +96,7 @@ class QdrantStoragePreflightTests(unittest.TestCase):
     def test_startup_orders_qdrant_before_opencode_and_live_probe(self):
         launcher = (ROOT / '.harness' / 'bin' / 'run-opencode-ssh').read_text(encoding='utf-8')
         preflight = '"$ROOT/.harness/bin/prepare-qdrant-storage" "$COMPOSE_FILE"'
-        qdrant_up = 'docker compose -f "$COMPOSE_FILE" up -d qdrant'
+        qdrant_up = '"$COMPOSE_CMD" -f "$COMPOSE_FILE" up -d qdrant'
         wait = 'AWOKI_QDRANT_WAIT_SERVICE=awoki-opencode-ssh'
         live = 'AWOKI_QDRANT_STORAGE_LIVE_ONLY=1'
         opencode = 'opencode_up+=(awoki-opencode-ssh)'
@@ -148,9 +150,13 @@ class QdrantStoragePreflightTests(unittest.TestCase):
             #!/usr/bin/env bash
             set -euo pipefail
             echo "$*" >> "$FAKE_DOCKER_LOG"
-            if [[ "${1:-}" == "compose" && "${2:-}" == "version" ]]; then exit 0; fi
+            if [[ "${1:-}" == "compose" && "${2:-}" == "version" ]]; then echo 2.34.0; exit 0; fi
             qdrant_full=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
             opencode_full=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+            if [[ "${1:-}" == "compose" && "$*" == *" ps -a -q awoki-netmon"* && -n "${FAKE_MONITOR_WORKLOAD:-}" ]]; then
+              echo fake-netmon
+              exit 0
+            fi
             if [[ "${1:-}" == "compose" && "$*" == *" ps -a -q qdrant"* ]]; then
               if [[ "${FAKE_COMPOSE_VISIBLE:-1}" == "1" ]]; then
                 if [[ "${FAKE_REVERSED_ID_FORMS:-0}" == "1" ]]; then
@@ -206,6 +212,7 @@ class QdrantStoragePreflightTests(unittest.TestCase):
                 esac
               elif [[ "$template" == *"project.working_dir"* ]]; then echo "$FAKE_RUNTIME_WORKDIR"
               elif [[ "$template" == *"io.awoki.runtime_instance_id"* ]]; then echo "$FAKE_RUNTIME_INSTANCE"
+              elif [[ "$template" == *"io.awoki.network_monitor.workload"* ]]; then echo "${FAKE_MONITOR_WORKLOAD:-}"
               elif [[ "$template" == *".Name"* ]]; then echo "/$cid"
               fi
               exit 0
@@ -225,7 +232,21 @@ class QdrantStoragePreflightTests(unittest.TestCase):
         env['FAKE_RUNTIME_INSTANCE'] = instance_id
         env['FAKE_DOWN_STATUS'] = '0'
         env['FAKE_COMPOSE_VISIBLE'] = '1'
+        # Dedicated monitor tests opt back in; these base fixtures have no overlay.
+        env['AWOKI_NETWORK_MONITOR'] = '0'
         return env, compose, log
+
+    def test_reconcile_never_removes_another_monitor_variant(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env, compose, log = self._fake_reconcile_env(root, working_dir=str(root), instance_id='a' * 32)
+            env['AWOKI_NETWORK_MONITOR'] = '1'
+            env['FAKE_MONITOR_WORKLOAD'] = 'mcp'
+            (root / 'docker-compose.opencode.netmon.yml').write_text('services: {}\n')
+            result = subprocess.run([str(RECONCILE_SCRIPT), str(compose)], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 3, result.stderr)
+            self.assertIn('another or unrecognized runtime variant', result.stderr)
+            self.assertNotIn('rm -f', log.read_text())
 
     def test_reconcile_same_path_stale_runtime_explains_and_removes_without_volumes(self):
         with tempfile.TemporaryDirectory() as td:
@@ -388,6 +409,7 @@ class QdrantStoragePreflightTests(unittest.TestCase):
             env['AWOKI_QDRANT_WAIT_SECONDS'] = '1'
             env['FAKE_DOCKER_LOG'] = str(log)
             env['FAKE_DOCKER_RUN_STATUS'] = '0'
+            env['AWOKI_NETWORK_MONITOR'] = '0'
             result = subprocess.run([str(WAIT_SCRIPT)], env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             docker_log = log.read_text(encoding='utf-8')
@@ -421,6 +443,7 @@ class QdrantStoragePreflightTests(unittest.TestCase):
             env['AWOKI_QDRANT_WAIT_SERVICE'] = 'awoki-opencode-ssh'
             env['AWOKI_QDRANT_WAIT_SECONDS'] = '1'
             env['FAKE_DOCKER_LOG'] = str(log)
+            env['AWOKI_NETWORK_MONITOR'] = '0'
             result = subprocess.run([str(WAIT_SCRIPT)], env=env, capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('did not become ready on Docker network', result.stderr)
@@ -433,7 +456,7 @@ class QdrantStoragePreflightTests(unittest.TestCase):
 
     def test_default_preflight_still_uses_current_compose_bind_probe(self):
         text = SCRIPT.read_text(encoding='utf-8')
-        self.assertIn('docker compose -f "$COMPOSE_FILE" run --rm --no-deps', text)
+        self.assertIn('"$COMPOSE_CMD" -f "$COMPOSE_FILE" run --rm --no-deps', text)
         self.assertIn('--user 0:0', text)
         self.assertIn('mkdir -p "$collections"', text)
         init_layout = (ROOT / '.harness' / 'bin' / 'init-layout').read_text(encoding='utf-8')

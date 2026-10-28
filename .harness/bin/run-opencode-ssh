@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+COMPOSE_CMD="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)/awoki-compose"
+
 ROOT="${AWOKI_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 cd "$ROOT"
 
@@ -10,6 +12,7 @@ SSH_DIR="$ROOT/.ssh-container"
 STATE="$ROOT/.opencode-state"
 INIT_MARKER="$ROOT/.harness/state/layout_initialized.json"
 COMPOSE_FILE="$ROOT/docker-compose.opencode.yml"
+MONITOR_ENABLED="$("$COMPOSE_CMD" --monitor-enabled)"
 
 read_env_default() {
   local key="$1"
@@ -160,9 +163,45 @@ check_published_port() {
 check_published_port "SSH" "$SSH_PORT" awoki-opencode-ssh
 check_published_port "OpenCode Web" "$WEB_PORT" awoki-opencode-ssh
 
+namespace_recreate_required() {
+  local container="$1" keeper="$2" mode state actual expected
+  if ! mode="$(docker inspect -f '{{ .HostConfig.NetworkMode }}' "$container")"; then
+    echo "[awoki] could not inspect the container's network mode; startup stopped." >&2
+    exit 3
+  fi
+  [[ "$mode" == "container:$keeper" ]] || return 0
+  if ! state="$(docker inspect -f '{{ .State.Status }}' "$container")"; then
+    echo "[awoki] could not inspect the container's runtime state; startup stopped." >&2
+    exit 3
+  fi
+  # A stopped container joins the keeper's current namespace when started.
+  [[ "$state" == running ]] || return 1
+  # Restarting a keeper preserves its Docker ID but creates a new namespace.
+  # Running dependants remain in the old namespace until they are recreated.
+  if ! expected="$(docker exec "$keeper" /usr/local/bin/python3 -c 'import os; print(os.readlink("/proc/self/ns/net"))' 2>/dev/null)" ||
+     ! actual="$(docker exec "$container" /usr/local/bin/python3 -c 'import os; print(os.readlink("/proc/self/ns/net"))' 2>/dev/null)" ||
+     [[ ! "$expected" =~ ^net:\[[0-9]+\]$ || ! "$actual" =~ ^net:\[[0-9]+\]$ ]]; then
+    echo "[awoki] could not verify the running container's network namespace; startup stopped." >&2
+    exit 3
+  fi
+  [[ "$actual" != "$expected" ]]
+}
+
 # Start Qdrant alone first. The actual long-lived service container, not merely
 # a disposable Compose probe, owns the storage contract.
-docker compose -f "$COMPOSE_FILE" up -d qdrant
+"$COMPOSE_CMD" -f "$COMPOSE_FILE" up -d qdrant
+if [[ "$MONITOR_ENABLED" == 1 ]]; then
+  # The Qdrant probe below uses --no-deps and joins this namespace, so its
+  # keeper must already exist. Monitor death must not remove Docker endpoints.
+  "$COMPOSE_CMD" -f "$COMPOSE_FILE" up -d --wait --wait-timeout 45 awoki-netns
+  keeper_id="$("$COMPOSE_CMD" -f "$COMPOSE_FILE" ps -q awoki-netns)"
+  old_monitor="$("$COMPOSE_CMD" -f "$COMPOSE_FILE" ps -a -q awoki-netmon)"
+  monitor_up=("$COMPOSE_CMD" -f "$COMPOSE_FILE" up -d --wait --wait-timeout 45)
+  if [[ -n "$old_monitor" ]] && namespace_recreate_required "$old_monitor" "$keeper_id"; then
+    monitor_up+=(--force-recreate)
+  fi
+  "${monitor_up[@]}" awoki-netmon
+fi
 AWOKI_QDRANT_WAIT_COMPOSE_FILE="$COMPOSE_FILE" \
 AWOKI_QDRANT_WAIT_SERVICE=awoki-opencode-ssh \
   "$ROOT/.harness/bin/wait-qdrant"
@@ -171,14 +210,22 @@ AWOKI_QDRANT_WAIT_SERVICE=awoki-opencode-ssh \
 AWOKI_QDRANT_STORAGE_LIVE_ONLY=1 \
   "$ROOT/.harness/bin/prepare-qdrant-storage" "$COMPOSE_FILE"
 
-opencode_up=(docker compose -f "$COMPOSE_FILE" up -d)
+opencode_up=("$COMPOSE_CMD" -f "$COMPOSE_FILE" up -d)
+if [[ "$MONITOR_ENABLED" == 1 ]]; then
+  keeper_id="$("$COMPOSE_CMD" -f "$COMPOSE_FILE" ps -q awoki-netns)"
+  old_workload="$("$COMPOSE_CMD" -f "$COMPOSE_FILE" ps -a -q awoki-opencode-ssh)"
+  if [[ -n "$old_workload" ]] && namespace_recreate_required "$old_workload" "$keeper_id"; then
+    # Recreate only this Compose workload to join the keeper's current namespace.
+    opencode_up+=(--force-recreate)
+  fi
+fi
 case "${AWOKI_OPENCODE_FORCE_RECREATE:-0}" in
   1|true|yes|on) opencode_up+=(--force-recreate) ;;
 esac
 opencode_up+=(awoki-opencode-ssh)
 "${opencode_up[@]}"
 
-CONTAINER_NAME="$(docker compose -f "$COMPOSE_FILE" ps -q awoki-opencode-ssh)"
+CONTAINER_NAME="$("$COMPOSE_CMD" -f "$COMPOSE_FILE" ps -q awoki-opencode-ssh)"
 
 wait_for_ssh() {
   local deadline=$((SECONDS + 30))

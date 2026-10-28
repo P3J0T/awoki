@@ -69,6 +69,25 @@ from implying that omitted work disappeared. Invalid TODO events preserve the
 previous mirror; an explicit empty list clears it without deleting project notes.
 Corrupt work state is preserved for recovery instead of being overwritten.
 
+TODO updates carry the human message identity observed by the plugin when the
+update arrives. The ledger checks it under the write lock: an update observed
+before a newer human cannot clear that human's review flag by finishing late;
+unknown identity also requires review. This is an ordering check, not proof of
+the TODO's original cause. The native event has no originating tool/message ID,
+so a stale payload first delivered after a newer human still needs model
+reconciliation with the newest request.
+
+Exact OpenCode message lookups have a 15-second deadline and request cancellation.
+A stalled lookup leaves attribution unknown and releases waiting hooks; a late
+response cannot establish user identity or completion after the deadline. Recovery
+does not introduce an automatic lookup retry loop.
+
+Capture acknowledges the canonical journal separately from derived maintenance.
+If a metadata or generated-view write fails after the journal append, the result
+retains its saved ID and a `capture_maintenance` warning, with index sync skipped.
+Exact recall can use that ID; repair storage and refresh before trusting derived
+views or index freshness. A failed journal append is still a save failure.
+
 User/terminal event persistence requires acknowledged state and identity, with
 one event-driven retry after failure. Queued repository continuation is bound to
 an opaque fingerprint of saved direction; changed/unavailable direction requires

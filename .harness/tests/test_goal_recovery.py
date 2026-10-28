@@ -133,6 +133,76 @@ class GoalRecoveryTests(unittest.TestCase):
             self.assertEqual(json.loads(result.stdout)['status'], 'rejected')
         self.assertEqual(len(self.status()['todos']), 1)
 
+    def test_delayed_todo_update_cannot_overwrite_newer_user_turn(self):
+        work_ledger.mark_user_turn(self.root, self.sid, message_id='old-user')
+        work_ledger.sync_todos(self.root, self.sid, [{'content': 'Inspect the original scope'}],
+                              source_user_message_id='old-user')
+        work_ledger.mark_user_turn(self.root, self.sid, message_id='new-user')
+        path = work_ledger._path(self.root, self.sid)
+        before = path.read_bytes()
+        delayed = work_ledger.sync_todos(self.root, self.sid, [{'content': 'Finish the original scope'}],
+                                        source_user_message_id='old-user')
+        self.assertEqual(delayed['reason'], 'todo_user_turn_mismatch')
+        self.assertTrue(delayed['previous_state_preserved'])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertTrue(self.status()['todos_need_review'])
+
+        current = work_ledger.sync_todos(self.root, self.sid, [{'content': 'Follow the revised scope'}],
+                                        source_user_message_id='new-user')
+        self.assertFalse(current['todos_need_review'])
+        before = path.read_bytes()
+        # A delayed old clear must not erase even a fully reconciled newer plan.
+        delayed_clear = work_ledger.sync_todos(self.root, self.sid, [], source_user_message_id='old-user')
+        self.assertEqual(delayed_clear['status'], 'rejected')
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_unknown_todo_origin_requires_review_and_invalid_origin_preserves_state(self):
+        work_ledger.mark_user_turn(self.root, self.sid, message_id='current-user')
+        work_ledger.sync_todos(self.root, self.sid, [{'content': 'Current plan'}],
+                              source_user_message_id='current-user')
+        unknown = work_ledger.sync_todos(self.root, self.sid, [{'content': 'Update after client restart'}])
+        self.assertEqual(unknown['status'], 'saved')
+        self.assertTrue(unknown['todos_need_review'])
+        cleared = work_ledger.sync_todos(self.root, self.sid, [], source_user_message_id='')
+        self.assertTrue(cleared['todos_need_review'])
+        before = work_ledger._path(self.root, self.sid).read_bytes()
+        for origin in (None, 12, {}, [], 'current-user' + ' ' * 201):
+            with self.subTest(origin=origin):
+                rejected = work_ledger.sync_todos(self.root, self.sid, [{'content': 'Unbound update'}],
+                                                 source_user_message_id=origin)
+                self.assertEqual(rejected['reason'], 'invalid_todo_origin')
+                self.assertEqual(work_ledger._path(self.root, self.sid).read_bytes(), before)
+
+    def test_matching_origin_does_not_acknowledge_unchanged_todo_replay(self):
+        todos = [{'content': 'Original plan'}]
+        work_ledger.mark_user_turn(self.root, self.sid, message_id='old-user')
+        work_ledger.sync_todos(self.root, self.sid, todos, source_user_message_id='old-user')
+        work_ledger.mark_user_turn(self.root, self.sid, message_id='new-user')
+        replay = work_ledger.sync_todos(self.root, self.sid, todos, source_user_message_id='new-user')
+        self.assertTrue(replay['todos_need_review'])
+        changed = work_ledger.sync_todos(self.root, self.sid, [{'content': 'Reconciled current plan'}],
+                                        source_user_message_id='new-user')
+        self.assertFalse(changed['todos_need_review'])
+
+    def test_todo_sync_cli_preserves_causal_origin_and_missing_origin_is_unknown(self):
+        work_ledger.mark_user_turn(self.root, self.sid, message_id='current-user')
+        env = dict(os.environ, AWOKI_ROOT=str(self.root))
+
+        def sync(payload):
+            result = subprocess.run([sys.executable, str(Path(opencode_events.__file__)), 'todo-sync',
+                                     '--session-id', self.sid], input=json.dumps(payload), text=True,
+                                    capture_output=True, env=env, check=True)
+            return json.loads(result.stdout)
+
+        saved = sync({'todos': [{'content': 'Current user plan'}], 'source_user_message_id': 'current-user'})
+        self.assertFalse(saved['todos_need_review'])
+        before = work_ledger._path(self.root, self.sid).read_bytes()
+        stale = sync({'todos': [], 'source_user_message_id': 'previous-user'})
+        self.assertEqual(stale['reason'], 'todo_user_turn_mismatch')
+        self.assertEqual(work_ledger._path(self.root, self.sid).read_bytes(), before)
+        unknown = sync({'todos': [{'content': 'Legacy client update'}]})
+        self.assertTrue(unknown['todos_need_review'])
+
     def test_long_todo_retains_late_record_ref_and_reports_omissions(self):
         ref = 'cont_20260929_abcdef012345'
         self.save_todos([{'content': 'x' * 850 + ' ' + ref}] * 65)

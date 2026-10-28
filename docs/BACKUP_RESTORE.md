@@ -31,7 +31,9 @@ A portable backup contains the authoritative/rebuildable-source data needed to m
 - `.harness/artifacts`, `.harness/memory`, and `.harness/notes.md`;
 - repository-local `.awoki-global/` data;
 - a separately configured `AWOKI_GLOBAL_ROOT` when it is outside `.awoki-global/`;
-- a separately configured global skills directory when it is not already inside a captured global root.
+- a separately configured global skills directory when it is not already inside a captured global root;
+- the saved `.network-monitor/mode` setting, when present, and previously saved
+  log exports under `.network-monitor/archives/`.
 
 Before capture, repository Git metadata is checked for portability. Linked worktrees, submodules, or alternates whose `.git` metadata/object store resolves outside `workspace/` are rejected rather than silently producing an incomplete repository. Convert them to self-contained clones first. Sockets, devices, and FIFOs inside captured data are also rejected instead of omitted.
 
@@ -65,6 +67,12 @@ A full backup adds the local derived search state:
 - `.harness/index/`;
 - global FTS/index state;
 - raw `data/qdrant/` storage.
+
+After services stop, full backup also exports the retained network-monitor logs
+from this checkout's managed Docker volume into `.network-monitor/archives/` and
+includes those exports. A failed or ambiguous export stops the backup; it cannot
+silently report that current logs were captured. If the monitor has never created
+a log volume, the manifest records its absence.
 
 Every Awoki Compose service must be stopped. Full mode captures mutable SQLite/project indexes as well as raw Qdrant storage, so `BACKUP_ALLOW_LIVE=1` is intentionally rejected for full backups. Use `BACKUP_STOP_CONTAINERS=1` or stop both Compose projects first.
 
@@ -106,7 +114,7 @@ make backup-full BACKUP_STOP_CONTAINERS=1
 make restore BACKUP=/path/to/archive.tar.gz RESTORE_STOP_CONTAINERS=1
 ```
 
-Containers stopped by the helper remain stopped. Restart them deliberately after verification. Standard MCP/OpenCode launchers and runtime Make targets honour `.harness/state/backup-restore.lock`, refuse to start during an active operation, and remove a stale regular-file lock whose owning PID is dead. Direct `docker compose` commands can bypass that guard, so do not run them concurrently. A non-regular/symlink lock is rejected.
+Containers stopped by the helper remain stopped. Restart them deliberately after verification. Active MCP one-off containers, paused containers and restarting containers also prevent a quiescent capture or restore. Standard MCP/OpenCode launchers and runtime Make targets honour `.harness/state/backup-restore.lock`, refuse to start during an active operation, and remove a stale regular-file lock whose owning PID is dead. Direct `docker compose` commands can bypass that guard, so do not run them concurrently. A non-regular/symlink lock is rejected.
 
 `BACKUP_ALLOW_LIVE=1` is available only as an explicit acknowledgement for a potentially inconsistent **portable** capture. It is rejected for full backups. Restore never runs against any live Awoki Compose service; there is no live-restore override.
 
@@ -152,13 +160,68 @@ Every host bind mount in both Compose files is classified and validated by `.har
 | `.opencode-state/cache`, `.opencode-state/npm` | no | no | Rebuildable caches |
 | `.ssh-container/` | opt-in | opt-in | `BACKUP_INCLUDE_SECRETS=1` |
 | Neovim and SSH-host-key named volumes | no | no | Recreated on the destination |
+| `.network-monitor/mode` | yes, if present | yes, if present | Saved setting; temporary shell overrides are not persisted |
+| `.network-monitor/archives/` | saved exports | saved exports plus fresh volume export | Readable log history; not restored into the active log volume |
 | tmpfs and `workspace/.lavish/state` | no | no | Ephemeral runtime state |
 
 Adding a new host bind mount without updating this classification makes repository validation fail.
 
-Docker named volumes are intentionally not captured. Neovim state can be re-created, and the SSH server host-key volume is regenerated. When the server host key changes, remove the stale entry from `.ssh-container/known_hosts` or recreate local SSH state.
+Docker named volumes are not copied as raw volume images. Neovim state can be
+re-created, and the SSH server host-key volume is regenerated. Network-monitor
+logs have the bounded file-export path described below. When the server host key
+changes, remove the stale entry from `.ssh-container/known_hosts` or recreate
+local SSH state.
 
-Archive entries preserve regular permission bits and safe relative symlinks, but ownership is normalised and restored as the user running the restore. ACLs, extended attributes, macOS resource forks, and filesystem-specific sparse/compression metadata are not preserved. Repair Linux ownership deliberately when the destination container UID/GID differs.
+## Network-monitor history
+
+A full backup captures the currently retained human-readable and JSONL log files,
+including their rotations, after writers have stopped. Each export has a unique
+directory, a checksum manifest, private directory/file permissions, and a bounded
+size. Export uses a read-only volume mount in a temporary container with no
+network, host-directory mounts or provider credentials. It requires the cached
+`awoki-network-monitor:local` image and never pulls an image.
+The result distinguishes a confirmed missing log volume from an unavailable Docker
+CLI or missing Compose configuration. These cases do not claim that logs were captured.
+
+Portable backup includes saved exports but does not read the active volume. To
+save current logs before a portable backup, stop the runtime and run:
+
+```sh
+.harness/bin/awoki-network-monitor export --runtime mcp
+make backup-portable
+```
+
+Use `--runtime opencode` for that runtime. Exports also work after ordinary
+shutdown has removed the monitor container; its managed log volume remains.
+Exports are kept until deliberately removed and are not made immutable against
+the file owner. The collector's normal rotation limits what is still available;
+export cannot recover events already rotated away or missed during an outage.
+Completed exports appear atomically in the history directory. A hard process kill
+or host loss can leave private `.network-monitor/.export-*` scratch or an export
+helper requiring cleanup, but unfinished staging is excluded from backup history.
+
+Restore preserves exports as files under `.network-monitor/archives/`. Open
+`activity.log` for readable history or process `activity.jsonl` as JSON Lines.
+The restarted monitor uses a fresh active volume on a new installation; archived
+logs and old process/health state are not loaded into it. Existing destination
+Docker volumes are not replaced by restore.
+
+The saved monitoring setting is restored independently. A different existing
+setting requires the normal explicit overwrite option; an identical setting is
+safe to keep. Older archives without this payload leave the destination setting
+untouched. A destination with no saved setting uses the default of monitoring on;
+an explicitly saved `off` remains off. Metadata-only shutdown checks use the base
+Compose configuration, so an older checkout does not need monitor overlays just
+to verify that its containers are stopped. Archives containing these new optional payloads require a backup
+reader with network-monitor backup support; older readers reject them rather than
+silently dropping the setting or history.
+
+Most archive entries preserve regular permission bits and safe relative symlinks,
+but monitor history rejects symlinks and restores with private directory/file
+permissions. Ownership is normalised and restored as the user running the restore.
+ACLs, extended attributes, macOS resource forks, and filesystem-specific
+sparse/compression metadata are not preserved. Repair Linux ownership deliberately
+when the destination container UID/GID differs.
 
 ## Restore into a new installation
 

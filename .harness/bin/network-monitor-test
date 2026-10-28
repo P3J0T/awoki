@@ -1,0 +1,5 @@
+#!/bin/sh
+# Explicit, isolated native integration run; never pulls/builds images.
+set -eu
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec python3 "$SCRIPT_DIR/../tests/network_monitor_native/driver.py" "$@"

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import time
 import uuid
@@ -920,11 +921,29 @@ def project_capture(
         allow_sensitive_plaintext=allow_sensitive_plaintext,
     )
     saved = continuity.append_record(pp.continuity, record)
-    if saved.get("_write_status") == "appended":
-        _bump_workspace(pp, saved)
-        _update_attached_sessions_after_capture(root, pp.project_id, str(saved.get("id") or ""))
-    if refresh:
-        refresh_project_files(root, pp.project_id)
+    stage = "workspace_metadata"
+    try:
+        if saved.get("_write_status") == "appended":
+            _bump_workspace(pp, saved)
+            stage = "session_metadata"
+            _update_attached_sessions_after_capture(root, pp.project_id, str(saved.get("id") or ""))
+        if refresh:
+            stage = "generated_views"
+            refresh_project_files(root, pp.project_id)
+    except OSError as exc:
+        # The journal append has already succeeded. Return its durable identity
+        # even if derived maintenance fails; do not run or certify index sync
+        # against incomplete views/metadata. Canonical append errors and invalid
+        # state (ValueError etc.) retain their normal failure path.
+        return {
+            **saved,
+            "capture_maintenance": {
+                "status": "warning", "stage": stage, "error_type": type(exc).__name__,
+                "canonical_record_saved": True,
+                "recovery_advice": "The note is saved. Use project_search with its ID for exact recall; repair local storage and run project_refresh before trusting generated views or index freshness.",
+            },
+            **({"exact_index_sync": {"status": "skipped", "reason": "capture_maintenance_incomplete"}} if sync_index else {}),
+        }
     hook_result = _run_capture_hook(root, pp.project_id, saved, views_refreshed=refresh) if sync_index else None
     if hook_result:
         saved = {**saved, "exact_index_sync": hook_result}
@@ -1224,7 +1243,66 @@ def rag_policy_hash(meta: Mapping[str, Any]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _index_freshness(pp: ProjectPaths, meta: Mapping[str, Any]) -> dict[str, Any]:
+def indexed_generated_views_match(
+    pp: ProjectPaths, manifest: Mapping[str, Any], meta: Mapping[str, Any] | None = None,
+) -> bool:
+    """Check the two bounded generated files against existing index decisions.
+
+    Canonical/source probes deliberately omit these self-describing views. Their
+    indexed bytes still need a separate check before reporting current retrieval.
+    No directory scan, index mutation or provider call belongs in this check.
+    """
+    try:
+        meta = meta if meta is not None else _meta(pp)
+        if manifest.get("project_policy_hash") != rag_policy_hash(meta):
+            return False
+        included, excluded = manifest.get("included"), manifest.get("excluded")
+        if not isinstance(included, list) or not isinstance(excluded, list):
+            return False
+        policy = meta.get("rag") if isinstance(meta.get("rag"), Mapping) else {}
+        for path, key in ((pp.situation, "index_situation"), (pp.handoff, "index_handoff")):
+            if not bool(policy.get(key, True)):
+                continue
+            relative = path.relative_to(pp.root).as_posix()
+            decisions = [(row, selected) for rows, selected in ((included, True), (excluded, False))
+                         for row in rows if isinstance(row, Mapping) and row.get("path") == relative]
+            if len(decisions) != 1:
+                return False
+            row, selected = decisions[0]
+            if row.get("included") is not selected:
+                return False
+            expected = row.get("content_hash")
+            if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+                return False
+            # HANDOFF is capped at 32,000 characters, so even all-four-byte
+            # Unicode fits. Refuse symlinks/FIFOs and bound reads after open too.
+            limit = 128 * 1024
+            if path.is_symlink():
+                return False
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(path, flags)
+            with os.fdopen(fd, "rb") as handle:
+                observed = os.fstat(handle.fileno())
+                if not stat.S_ISREG(observed.st_mode) or observed.st_size > limit:
+                    return False
+                data = handle.read(limit + 1)
+            if len(data) > limit or hashlib.sha256(data).hexdigest() != expected:
+                return False
+            no_rag = indexing_policy._has_no_rag_marker(path, data)
+            if selected and no_rag:
+                return False
+            if not selected and not (row.get("reason") == "no_rag_marker" and no_rag):
+                # Unsupported/missing decisions are unknown. A stable explicit
+                # no-RAG exclusion is current; removing its marker is a change.
+                return False
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _index_freshness(
+    pp: ProjectPaths, meta: Mapping[str, Any], *, check_generated: bool = True,
+) -> dict[str, Any]:
     manifest = indexing_policy.read_index_manifest(pp.index_manifest)
     workspace_generation = int((meta.get("continuity") or {}).get("workspace_generation") or 0)
     indexed_generation = int(manifest.get("workspace_generation") or 0)
@@ -1239,7 +1317,8 @@ def _index_freshness(pp: ProjectPaths, meta: Mapping[str, Any]) -> dict[str, Any
     current_policy_hash = rag_policy_hash(meta)
     indexed_policy_hash = str(manifest.get("project_policy_hash") or "")
     policy_matches = bool(indexed_policy_hash) and indexed_policy_hash == current_policy_hash
-    current = bool(manifest) and indexed_generation >= workspace_generation and probe_matches and policy_matches
+    generated_matches = indexed_generated_views_match(pp, manifest, meta) if check_generated else True
+    current = bool(manifest) and indexed_generation >= workspace_generation and probe_matches and policy_matches and generated_matches
     return {
         "workspace_generation": workspace_generation,
         "indexed_generation": indexed_generation,
@@ -1257,6 +1336,7 @@ def _index_freshness(pp: ProjectPaths, meta: Mapping[str, Any]) -> dict[str, Any
         "project_policy_hash": current_policy_hash,
         "indexed_project_policy_hash": indexed_policy_hash,
         "policy_matches": policy_matches,
+        "generated_views_match": generated_matches if check_generated else None,
         "workspace_probe_file_count": current_probe["file_count"],
         "indexed_at": manifest.get("indexed_at", ""),
         "included_count": len(manifest.get("included", [])) if isinstance(manifest.get("included"), list) else 0,
@@ -1392,7 +1472,9 @@ def _continuations(records: list[dict[str, Any]], pp: ProjectPaths, limit: int =
     reconciliation rather than choosing an identity merely by recency.
     """
     out: list[str] = []
-    closed_states = {"done", "closed", "resolved", "superseded"}
+    # Match goal_projection's terminal states so generated handoffs cannot
+    # recommend work that canonical checkpoint recovery already treats as closed.
+    closed_states = {"done", "complete", "completed", "closed", "resolved", "superseded", "retired", "cancelled", "canceled"}
 
     goal = continuity.load_goal_projection(pp.memory_dir, pp.project_id)
     if goal["status"] in {"ambiguous", "unknown"}:
@@ -1463,7 +1545,9 @@ def _render_situation(pp: ProjectPaths, meta: Mapping[str, Any], records: list[d
     materials = _safe_workspace_materials(pp, 12)
     repository = _repository_state_lines(pp)
     continuations = _continuations(records, pp, 6)
-    freshness = _index_freshness(pp, meta)
+    # Embedding the freshness of this view's own bytes would make every badge
+    # rewrite invalidate the next snapshot. Public status checks both views.
+    freshness = _index_freshness(pp, meta, check_generated=False)
     generation = int((meta.get("continuity") or {}).get("workspace_generation") or 0)
     lines = [
         f"# Situation: {pp.project_id}",
@@ -1480,10 +1564,10 @@ def _render_situation(pp: ProjectPaths, meta: Mapping[str, Any], records: list[d
         *_section("Possible continuations", [f"- {value}" for value in continuations] + ["- Continue in a different direction supplied by the user."]),
         "## Index freshness",
         "",
-        "- scope: project memory/general RAG projection (not structural code-index freshness)",
+        "- scope: saved source generation; use project_status for live generated-view freshness",
         f"- workspace_generation: {freshness['workspace_generation']}",
         f"- indexed_generation: {freshness['indexed_generation']}",
-        f"- project_memory_index_current: {str(freshness['project_memory_index_current']).lower()}",
+        f"- source_generation_index_current: {str(freshness['project_memory_index_current']).lower()}",
         "",
     ]
     return _bounded_markdown("\n".join(lines), 12_000)
@@ -1504,7 +1588,7 @@ def _render_handoff(
     repository = _repository_state_lines(pp)
     continuations = _continuations(records, pp, 10)
     burp_runs = burp_run_pointers(pp, 5)
-    freshness = _index_freshness(pp, meta)
+    freshness = _index_freshness(pp, meta, check_generated=False)
     generation = int((meta.get("continuity") or {}).get("workspace_generation") or 0)
     source_lines = [f"- {continuity.source_label(source)}" for source in sources]
     burp_lines = [
@@ -1542,10 +1626,10 @@ def _render_handoff(
         "",
         "## Index state",
         "",
-        "- scope: project memory/general RAG projection (not structural code-index freshness)",
+        "- scope: saved source generation; use project_status for live generated-view freshness",
         f"- workspace_generation: {freshness['workspace_generation']}",
         f"- indexed_generation: {freshness['indexed_generation']}",
-        f"- project_memory_index_current: {str(freshness['project_memory_index_current']).lower()}",
+        f"- source_generation_index_current: {str(freshness['project_memory_index_current']).lower()}",
         f"- included_documents: {freshness['included_count']}",
         f"- excluded_candidates: {freshness['excluded_count']}",
         "",

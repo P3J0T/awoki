@@ -851,7 +851,7 @@ PY
 
     def test_runtime_diagnostics_work_from_host_or_ssh_container(self) -> None:
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
-        self.assertIn("docker compose -f docker-compose.opencode.yml exec -T -u op awoki-opencode-ssh", makefile)
+        self.assertIn(".harness/bin/awoki-compose -f docker-compose.opencode.yml exec -T -u op awoki-opencode-ssh", makefile)
         self.assertIn("--profile retrieval -- /awoki/.harness/bin/embedding-benchmark", makefile)
         self.assertIn("--profile retrieval -- /awoki/.harness/bin/reranker-benchmark", makefile)
         self.assertIn("EMBEDDING_BENCHMARK_ARGS", makefile)
@@ -1324,7 +1324,7 @@ PY
         launcher = (ROOT / ".harness" / "bin" / "run-opencode-ssh").read_text(
             encoding="utf-8"
         )
-        self.assertIn("docker compose -f docker-compose.opencode.yml build", text)
+        self.assertIn('"$COMPOSE_CMD" -f docker-compose.opencode.yml build', text)
         self.assertIn("AWOKI_OPENCODE_FORCE_RECREATE=1", text)
         self.assertIn('"$ROOT/.harness/bin/run-opencode-ssh"', text)
         self.assertIn("opencode_up+=(--force-recreate)", launcher)

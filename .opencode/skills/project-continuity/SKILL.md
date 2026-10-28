@@ -140,6 +140,9 @@ a form or approve every note. Ask about material ambiguity or new authority.
    without an observed saved ID. Refresh generated views only when needed;
    `project_pause` is for an actual pause/detach, not every checkpoint. Never edit
    `SITUATION.md` or `HANDOFF.md` directly or create a parallel checkpoint database.
+   A `capture_maintenance` warning means the note was saved but derived updates
+   failed. Exact-read the returned ID, report the warning, and repair/refresh
+   before relying on handoff or index freshness; do not blindly save it again.
 
 On resume, open the intended project and use `project_search` for the checkpoint
 topic plus related corrections. Exact-read its record and important referenced

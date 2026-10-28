@@ -2,6 +2,7 @@
 
 These checks exercise persistence/routing, not a model's semantic judgment.
 """
+import json
 from pathlib import Path
 import unittest
 from unittest import mock
@@ -78,6 +79,27 @@ class InvestigationCheckpointTests(unittest.TestCase):
         self.assertEqual(restored['supersedes'], [lead['id']])
         self.assertIn('Rejected lead:', self.pp.handoff.read_text())
 
+    def test_terminal_checkpoint_states_do_not_resume_finished_work(self):
+        lead = self.save('Open lead: callback configuration remains unresolved',
+            kind='hypothesis', state='unresolved',
+            likely_continuation='Inspect the unresolved callback configuration.')
+        for state in ('done', 'complete', 'completed', 'closed', 'resolved',
+                      'superseded', 'retired', 'cancelled', 'canceled'):
+            with self.subTest(state=state):
+                checkpoint = self.save(f'Checkpoint: terminal investigation branch {state}',
+                    kind='reflection', tags=['investigation-checkpoint'], state=state,
+                    likely_continuation=f'Repeat finished branch {state}.')
+                self.assertEqual(checkpoint['status'], 'captured')
+                projection = project_workspace.continuity.load_goal_projection(self.pp.memory_dir, 'demo')
+                self.assertNotIn(checkpoint['id'], [row['record_id'] for row in projection['checkpoints']])
+                choices = project_workspace._continuations(project_workspace.continuity_records(self.pp), self.pp)
+                self.assertNotIn(checkpoint['likely_continuation'], choices)
+                self.assertIn(lead['likely_continuation'], choices)
+                for path in (self.pp.situation, self.pp.handoff):
+                    generated = path.read_text()
+                    self.assertNotIn(checkpoint['likely_continuation'], generated)
+                    self.assertIn(lead['likely_continuation'], generated)
+
     def test_explicit_checkpoint_advice_does_not_create_a_goal_or_reject_exploration(self):
         result = self.save('Callback boundary remains open', kind='reflection',
                            tags=['investigation-checkpoint'])
@@ -106,6 +128,79 @@ class InvestigationCheckpointTests(unittest.TestCase):
                                       'tags': ['investigation-checkpoint']}])
         self.assertEqual(result['written'], 1)
         self.assertTrue(any('likely_continuation' in advice for advice in result['items'][0]['capture_advice']))
+
+    def test_saved_checkpoint_is_acknowledged_when_generated_file_is_unwritable(self):
+        for field in ('situation', 'handoff'):
+            with self.subTest(field=field):
+                path = getattr(self.pp, field)
+                path.unlink()
+                path.mkdir()
+                summary = f'Checkpoint: preserve exact ID despite blocked {field}'
+                with mock.patch.object(project_workspace, '_run_capture_hook') as index_hook:
+                    saved = self.save(summary, kind='reflection', tags=['investigation-checkpoint'])
+                index_hook.assert_not_called()
+                self.assertEqual(saved['status'], 'captured')
+                self.assertEqual(saved['capture_maintenance']['stage'], 'generated_views')
+                self.assertEqual(saved['capture_maintenance']['error_type'], 'IsADirectoryError')
+                self.assertTrue(saved['capture_maintenance']['canonical_record_saved'])
+                self.assertEqual(saved['exact_index_sync']['status'], 'skipped')
+                recalled = self.get([saved['id']])['records'][0]
+                self.assertEqual(recalled['summary'], summary)
+                before = self.pp.continuity.read_bytes()
+                retried = self.save(summary, kind='reflection', tags=['investigation-checkpoint'])
+                self.assertEqual(retried['status'], 'duplicate')
+                self.assertEqual(retried['id'], saved['id'])
+                self.assertEqual(self.pp.continuity.read_bytes(), before)
+                path.rmdir()
+                project_workspace.refresh_project_files(self.root, 'demo')
+                self.assertIn(summary, path.read_text())
+
+    def test_batch_keeps_saved_ids_and_maintenance_warnings_after_view_failure(self):
+        self.pp.situation.unlink()
+        self.pp.situation.mkdir()
+        result = self.save('', items=[
+            {'summary': 'Checkpoint: callback remains unresolved', 'kind': 'reflection',
+             'tags': ['investigation-checkpoint']},
+            {'summary': 'Independent observation: source uses a callback'},
+        ])
+        self.assertEqual(result['status'], 'captured')
+        self.assertEqual(result['written'], 2)
+        self.assertFalse(result['atomic'])
+        ids = [row['id'] for row in result['items']]
+        self.assertEqual(len(set(ids)), 2)
+        for row in result['items']:
+            self.assertEqual(row['status'], 'captured')
+            self.assertEqual(row['capture_maintenance']['status'], 'warning')
+            self.assertEqual(row['exact_index_sync']['status'], 'skipped')
+        self.assertEqual(self.get(ids)['unavailable_ids'], [])
+
+    def test_saved_id_survives_metadata_io_failures_without_exception_text(self):
+        for function, stage in (('_bump_workspace', 'workspace_metadata'),
+                                ('_update_attached_sessions_after_capture', 'session_metadata')):
+            with self.subTest(stage=stage):
+                with mock.patch.object(project_workspace, function, side_effect=PermissionError('PRIVATE_PATH_SENTINEL')), \
+                        mock.patch.object(project_workspace, 'refresh_project_files') as refresh, \
+                        mock.patch.object(project_workspace, '_run_capture_hook') as index_hook:
+                    saved = self.save(f'Checkpoint: metadata failure at {stage}')
+                self.assertEqual(saved['status'], 'captured')
+                self.assertEqual(saved['capture_maintenance']['stage'], stage)
+                self.assertEqual(saved['capture_maintenance']['error_type'], 'PermissionError')
+                self.assertNotIn('PRIVATE_PATH_SENTINEL', json.dumps(saved))
+                self.assertEqual(self.get([saved['id']])['unavailable_ids'], [])
+                refresh.assert_not_called()
+                index_hook.assert_not_called()
+
+    def test_canonical_append_failure_is_not_reported_as_a_saved_checkpoint(self):
+        before = self.pp.continuity.read_bytes()
+        with mock.patch.object(project_workspace.continuity, 'append_record', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                self.save('Checkpoint: append failed')
+        self.assertEqual(self.pp.continuity.read_bytes(), before)
+
+    def test_invalid_post_append_state_is_not_swallowed_as_storage_warning(self):
+        with mock.patch.object(project_workspace, 'refresh_project_files', side_effect=ValueError('invalid state')):
+            with self.assertRaises(ValueError):
+                self.save('Checkpoint: invalid derived state still requires repair')
 
     def test_new_direction_precedes_old_checkpoint_suggestion(self):
         checkpoint = self.save('Checkpoint: callback boundary', kind='reflection',

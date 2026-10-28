@@ -5,6 +5,7 @@ workspace/
 .awoki-global/
 .opencode-state/
 .ssh-container/
+.network-monitor/
 secrets/
 data/
 .harness/tmp/
