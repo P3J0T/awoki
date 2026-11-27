@@ -1,0 +1,23 @@
+name: Hosted appliance smoke (OpenCode 2.4.1)
+
+on:
+  push:
+    branches:
+      - review/awoki-appliance-ci
+
+permissions:
+  contents: read
+
+jobs:
+  appliance-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 115
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check smoke driver without Docker
+        run: python3 -m unittest discover -s .github -p 'test_appliance_smoke.py' -v
+      - name: Real clean install and session persistence across app recreation
+        shell: bash
+        run: python3 .github/appliance_smoke.py

@@ -234,25 +234,27 @@ class RuntimeContractTests(unittest.TestCase):
         self.assertIn('AWOKI_OPENCODE_WEB_USERNAME: ${AWOKI_OPENCODE_WEB_USERNAME:-opencode}', compose)
         self.assertIn('./.opencode-state/web-auth:/awoki-web-auth:ro', compose)
         self.assertNotIn('AWOKI_OPENCODE_WEB_PASSWORD:', compose)
+        self.assertNotIn('OPENCODE_PASSWORD:', compose)
         self.assertNotIn('OPENCODE_SERVER_PASSWORD:', compose)
 
-    def test_awoki_opencode_attach_uses_runtime_secret_without_password_argv(self) -> None:
+    def test_awoki_opencode_server_uses_runtime_secret_without_password_argv(self) -> None:
         client = (ROOT / ".harness" / "bin" / "awoki-opencode").read_text(encoding="utf-8")
-        self.assertIn('opencode attach "http://127.0.0.1:${AWOKI_OPENCODE_WEB_PORT:-4096}"', client)
-        self.assertIn('export OPENCODE_SERVER_PASSWORD="$(cat "$password_file")"', client)
+        self.assertIn('opencode --server "http://127.0.0.1:${AWOKI_OPENCODE_WEB_PORT:-4096}"', client)
+        self.assertIn('export OPENCODE_PASSWORD="$(cat "$password_file")"', client)
         self.assertNotIn('--password', client)
         self.assertNotIn('-p "$password', client)
 
-    def test_opencode_web_entrypoint_uses_tmpfs_secret_and_headless_browser_shim(self) -> None:
+    def test_opencode_web_entrypoint_uses_tmpfs_secret_and_foreground_serve(self) -> None:
         entrypoint = (ROOT / ".harness" / "bin" / "opencode-ssh-entrypoint").read_text(encoding="utf-8")
         self.assertIn('install -o op -g op -m 0600 "$web_host_password" "$web_runtime_password"', entrypoint)
-        self.assertIn('/run/awoki/opencode-web-bin/xdg-open', entrypoint)
-        self.assertIn('OPENCODE_SERVER_PASSWORD="$(cat "$password_file")"', entrypoint)
-        self.assertNotIn('OPENCODE_SERVER_PASSWORD="$web_password"', entrypoint)
-        self.assertIn('exec opencode web --hostname 0.0.0.0 --port "$AWOKI_OPENCODE_WEB_PORT"', entrypoint)
+        self.assertNotIn('xdg-open', entrypoint)
+        self.assertIn('OPENCODE_PASSWORD="$(cat "$password_file")"', entrypoint)
+        self.assertNotIn('OPENCODE_PASSWORD="$web_password"', entrypoint)
+        self.assertIn('exec opencode serve --hostname 0.0.0.0 --port "$AWOKI_OPENCODE_WEB_PORT"', entrypoint)
         self.assertIn('opencode-web-health', entrypoint)
         snapshot = (ROOT / ".harness" / "bin" / "awoki-runtime-snapshot").read_text(encoding="utf-8")
         self.assertNotIn("AWOKI_OPENCODE_WEB_PASSWORD", snapshot)
+        self.assertNotIn("OPENCODE_PASSWORD", snapshot)
         self.assertNotIn("OPENCODE_SERVER_PASSWORD", snapshot)
 
     def test_opencode_web_health_probe_requires_basic_auth_and_parses_version(self) -> None:
@@ -262,11 +264,11 @@ class RuntimeContractTests(unittest.TestCase):
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802
-                if self.path != "/global/health" or self.headers.get("Authorization") != expected_auth:
+                if self.path != "/api/info" or self.headers.get("Authorization") != expected_auth:
                     self.send_response(401)
                     self.end_headers()
                     return
-                body = json.dumps({"healthy": True, "version": "test-version"}).encode()
+                body = json.dumps({"version": "2.4.1", "pid": 123, "urls": [], "paths": {"tmp": "/fixture/tmp"}}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -297,17 +299,17 @@ class RuntimeContractTests(unittest.TestCase):
                     timeout=10,
                 )
                 self.assertEqual(completed.returncode, 0, completed.stderr)
-                self.assertIn("awoki_opencode_web=ok version=test-version", completed.stdout)
+                self.assertIn("awoki_opencode_web=ok version=2.4.1", completed.stdout)
         finally:
             server.shutdown()
             server.server_close()
 
-    def test_opencode_runtime_compatibility_checks_web_and_attach_surfaces(self) -> None:
+    def test_opencode_runtime_compatibility_checks_serve_and_server_surfaces(self) -> None:
         compat = (ROOT / ".harness" / "bin" / "opencode-runtime-compat-check").read_text(encoding="utf-8")
-        self.assertIn("opencode web --help", compat)
-        self.assertIn("opencode attach --help", compat)
+        self.assertIn('["opencode", "serve", "--help"]', compat)
+        self.assertIn('["opencode", "--help"]', compat)
         self.assertIn("--hostname", compat)
-        self.assertIn("--password", compat)
+        self.assertIn("--server", compat)
 
 
 
@@ -469,7 +471,12 @@ class RuntimeContractTests(unittest.TestCase):
             'assert result["execution_backend"] == "prebuilt_pinned_helper", result',
         ):
             self.assertIn(required, helper_setup)
-        self.assertIn("run: make validate PYTHON=python", workflow[validate:])
+        validation_step = workflow[validate:].split("\n      - name:", 1)[0]
+        self.assertTrue(any(
+            line.strip() == "make validate PYTHON=python"
+            for line in validation_step.splitlines()
+        ), "the validation step must actually invoke the maintained regression target")
+        self.assertIn('env -i HOME="$RUNNER_TEMP/awoki-test-home"', validation_step)
 
     def test_both_images_fail_build_on_incompatible_mcp_runtime(self) -> None:
         dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
@@ -1079,7 +1086,7 @@ PY
             if is_mcp_tool and any(argument.arg == "session_id" for argument in arguments):
                 session_scoped.add(node.name)
 
-        plugin = (ROOT / ".opencode" / "plugins" / "awoki-continuity.ts").read_text(encoding="utf-8")
+        plugin = (ROOT / ".opencode" / "plugins" / "awoki-continuity" / "engine.ts").read_text(encoding="utf-8")
         match = re.search(
             r"const sessionAwareTools = new Set\(\[(.*?)\]\)",
             plugin,
@@ -1139,15 +1146,16 @@ PY
         self.assertEqual(critical["qdrant_server"]["image"], "qdrant/qdrant:v1.18.2")
         dockerfile = (ROOT / "Dockerfile.opencode").read_text(encoding="utf-8")
         self.assertIn("ARG OPENCODE_INSTALL_MODE=latest", dockerfile)
-        self.assertIn('latest) opencode_spec="opencode-ai@latest"', dockerfile)
-        self.assertIn('opencode_spec="opencode-ai@${OPENCODE_SAFE_VERSION}"', dockerfile)
+        self.assertIn('latest) opencode_spec="@opencode/cli@latest"', dockerfile)
+        self.assertIn('opencode_spec="@opencode/cli@${OPENCODE_SAFE_VERSION}"', dockerfile)
         self.assertIn("OPENCODE_DISABLE_AUTOUPDATE=1", dockerfile)
         self.assertIn('channel_state="latest_untested"', dockerfile)
-        plugin = (ROOT / ".opencode" / "plugins" / "awoki-continuity.ts").read_text(encoding="utf-8")
-        self.assertIn("compatibility is resolved at image build", plugin)
+        plugin = (ROOT / ".opencode" / "plugins" / "awoki-continuity" / "index.ts").read_text(encoding="utf-8")
+        self.assertIn('import { Plugin } from "@opencode/plugin"', plugin)
+        self.assertIn("export default Plugin.define", plugin)
         plugin_package = json.loads((ROOT / ".opencode" / "package.json").read_text(encoding="utf-8"))
-        self.assertEqual(plugin_package["dependencies"]["@opencode-ai/plugin"], "latest")
-        self.assertEqual(plugin_package["dependencies"]["@opencode-ai/sdk"], "latest")
+        self.assertEqual(plugin_package["dependencies"]["@opencode/plugin"], "latest")
+        self.assertEqual(plugin_package["dependencies"]["@opencode/client"], "latest")
         self.assertTrue((ROOT / ".harness" / "bin" / "opencode-runtime-compat-check").exists())
         entrypoint = (ROOT / ".harness" / "bin" / "opencode-ssh-entrypoint").read_text(encoding="utf-8")
         self.assertIn("/awoki/.harness/bin/opencode-runtime-compat-check", entrypoint)
@@ -1190,7 +1198,7 @@ PY
 
     def test_repository_readiness_continuation_is_optional_best_effort_and_todo_visible(self) -> None:
         skill = (ROOT / ".opencode" / "skills" / "repository-readiness" / "SKILL.md").read_text(encoding="utf-8")
-        plugin = (ROOT / ".opencode" / "plugins" / "awoki-continuity.ts").read_text(encoding="utf-8")
+        plugin = (ROOT / ".opencode" / "plugins" / "awoki-continuity" / "engine.ts").read_text(encoding="utf-8")
         for required in (
             "project_continuation_schedule", "project_continuation_status", "project_continuation_finalize",
             "todowrite", "best-effort", "not a correctness dependency", "unattached",
@@ -1206,11 +1214,16 @@ PY
             self.assertIn(required, plugin)
         self.assertNotIn("setInterval", plugin)
         for cfg_name in ("opencode.jsonc", "opencode.container.jsonc"):
-            config = (ROOT / cfg_name).read_text(encoding="utf-8")
-            self.assertIn('"todowrite": "allow"', config)
+            from jsonc import loads
+            config = loads((ROOT / cfg_name).read_text(encoding="utf-8"))
+            self.assertIs(config["experimental"]["todo"], True)
+            self.assertIn({"action": "todowrite", "resource": "*", "effect": "allow"}, config["permissions"])
 
     def test_compaction_continuity_persists_todos_and_structured_acceptance_without_system_injection(self) -> None:
-        plugin = (ROOT / ".opencode" / "plugins" / "awoki-continuity.ts").read_text(encoding="utf-8")
+        # This asserts the normalized engine/bridge contract. Legacy transcript
+        # events below are not registered V2 hooks; native wiring is gated in
+        # test_plugin_v2 and validate_native_opencode_adapter separately.
+        plugin = (ROOT / ".opencode" / "plugins" / "awoki-continuity" / "engine.ts").read_text(encoding="utf-8")
         bridge = (ROOT / ".harness" / "opencode_events.py").read_text(encoding="utf-8")
         agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
         skill = (ROOT / ".opencode" / "skills" / "project-continuity" / "SKILL.md").read_text(encoding="utf-8")
@@ -1260,7 +1273,7 @@ PY
         for config in ("opencode.jsonc", "opencode.container.jsonc"):
             cfg = json.loads(strip_jsonc((ROOT / config).read_text(encoding="utf-8")))
             self.assertEqual(cfg["instructions"], [".harness/AGENT_CORE.md"])
-            self.assertEqual(cfg["compaction"], {"auto": True, "prune": False, "reserved": 10000})
+            self.assertEqual(cfg["compaction"], {"auto": True, "keep": {"tokens": 15000}, "buffer": 10000})
         loaded = harness_core.load_skill("project-continuity", scope="project",
                                          paths=harness_core.HarnessPaths(ROOT, ROOT))
         skill_path = Path(loaded["path"])

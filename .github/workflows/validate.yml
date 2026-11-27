@@ -12,14 +12,22 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # A qualification target, not a promise for every moving 2.x release.
+      OPENCODE_TEST_VERSION: '2.4.1'
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.5'
       - uses: actions/setup-go@v5
         with:
           # Match the runtime's Go builder; there is no module dependency cache.
@@ -46,20 +54,58 @@ jobs:
           assert result["execution_backend"] == "prebuilt_pinned_helper", result
           print("go_semantics_ci_backend=prebuilt_pinned_helper")
           PY
-      - name: Resolve and type-check the current OpenCode SDK
+      - name: Install the exact OpenCode qualification tuple
         shell: bash
         run: |
           set -euo pipefail
-          sdk_version="$(npm view opencode-ai version)"
-          sdk_dir="$(mktemp -d)"
+          sdk_version="$OPENCODE_TEST_VERSION"
+          sdk_dir="$RUNNER_TEMP/awoki-opencode-sdk"
           npm install --prefix "$sdk_dir" --ignore-scripts --save-exact \
             typescript@7.0.2 @types/node@22.20.2 \
-            "@opencode-ai/plugin@$sdk_version" "@opencode-ai/sdk@$sdk_version"
-          export PATH="$sdk_dir/node_modules/.bin:$PATH"
-          tsc --version
-          AWOKI_PLUGIN_NODE_MODULES="$sdk_dir/node_modules" \
-            python .harness/validate_opencode_plugin.py --require-sdk
+            "@opencode/cli@$sdk_version" "@opencode/plugin@$sdk_version" "@opencode/client@$sdk_version"
+          # The official installer selects the already-installed platform binary.
+          node "$sdk_dir/node_modules/@opencode/cli/postinstall.mjs"
+          test "$("$sdk_dir/node_modules/.bin/opencode" --version)" = "opencode v$sdk_version"
+          printf '%s\n' "$sdk_dir/node_modules/.bin" >> "$GITHUB_PATH"
+          printf 'AWOKI_PLUGIN_NODE_MODULES=%s\n' "$sdk_dir/node_modules" >> "$GITHUB_ENV"
+          printf 'AWOKI_TEST_OPENCODE_BIN=%s\n' "$sdk_dir/node_modules/.bin/opencode" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/awoki-test-home" "$RUNNER_TEMP/awoki-native-evidence"
       - name: Validate source and run regression suite
-        run: make validate PYTHON=python
-      - name: Exercise all provider authentication contracts on loopback
-        run: make ai-config-test PYTHON=python
+        shell: bash
+        run: |
+          set -euo pipefail
+          env -i HOME="$RUNNER_TEMP/awoki-test-home" PATH="$PATH" TMPDIR="$RUNNER_TEMP" LANG=C.UTF-8 \
+            AWOKI_PLUGIN_NODE_MODULES="$AWOKI_PLUGIN_NODE_MODULES" \
+            python .harness/validate_opencode_plugin.py --require-sdk
+          env -i HOME="$RUNNER_TEMP/awoki-test-home" PATH="$PATH" TMPDIR="$RUNNER_TEMP" LANG=C.UTF-8 \
+            AWOKI_PLUGIN_NODE_MODULES="$AWOKI_PLUGIN_NODE_MODULES" \
+            AWOKI_TEST_OPENCODE_BIN="$AWOKI_TEST_OPENCODE_BIN" \
+            make validate PYTHON=python
+      - name: Exercise legacy and native provider authentication on loopback
+        shell: bash
+        run: |
+          set -euo pipefail
+          for schema in legacy native; do
+            options=()
+            if [[ "$schema" == native ]]; then options+=(--native); fi
+            env -i HOME="$RUNNER_TEMP/awoki-test-home" PATH="$PATH" TMPDIR="$RUNNER_TEMP" LANG=C.UTF-8 \
+              python .harness/provider_contract_probe.py --opencode-bin "$AWOKI_TEST_OPENCODE_BIN" "${options[@]}"
+          done
+      - name: Exercise the real host, MCP and continuity lifecycle
+        shell: bash
+        run: |
+          set -euo pipefail
+          env -i HOME="$RUNNER_TEMP/awoki-test-home" PATH="$PATH" TMPDIR="$RUNNER_TEMP" LANG=C.UTF-8 \
+            AWOKI_PLUGIN_NODE_MODULES="$AWOKI_PLUGIN_NODE_MODULES" \
+            python .harness/tests/opencode_v2_native/run.py --suite all \
+              --root "$GITHUB_WORKSPACE" --cli "$AWOKI_TEST_OPENCODE_BIN" --python "$(command -v python)" \
+              --node-modules "$AWOKI_PLUGIN_NODE_MODULES" --scratch-dir "$RUNNER_TEMP" \
+              --evidence-dir "$RUNNER_TEMP/awoki-native-evidence"
+      - name: Retain bounded synthetic-test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode-v2-native-evidence
+          path: ${{ runner.temp }}/awoki-native-evidence
+          if-no-files-found: ignore
+          retention-days: 14

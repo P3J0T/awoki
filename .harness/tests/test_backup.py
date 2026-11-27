@@ -752,10 +752,19 @@ class BackupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             root = make_root(base)
-            fifo = root / "workspace" / "projects" / "demo" / "runtime.fifo"
-            os.mkfifo(fifo)
-            with self.assertRaisesRegex(backup.BackupError, "unsupported socket/device/FIFO"):
-                backup.create_backup(root, mode="portable", output_dir=base / "backups")
+            with env(AWOKI_GLOBAL_ROOT=root / ".awoki-global"), mock.patch.object(
+                backup, "_running_compose_services", return_value=[]
+            ):
+                # Isolate Docker, not archive validation. Prove the same fixture
+                # is valid before adding the unsupported canonical-data entry.
+                baseline = backup.create_backup(root, mode="portable", output_dir=base / "valid-backups")
+                self.assertEqual(backup.verify_backup(Path(baseline["archive"]))["status"], "verified")
+                fifo = root / "workspace" / "projects" / "demo" / "runtime.fifo"
+                os.mkfifo(fifo)
+                output = base / "rejected-backups"
+                with self.assertRaisesRegex(backup.BackupError, "unsupported socket/device/FIFO"):
+                    backup.create_backup(root, mode="portable", output_dir=output)
+                self.assertEqual(list(output.iterdir()), [])
 
     def test_backup_output_cannot_be_inside_archived_data(self):
         with tempfile.TemporaryDirectory() as tmp:

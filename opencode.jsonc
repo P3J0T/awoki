@@ -43,20 +43,23 @@
   ],
 
   // Conservative defaults: ask before edits/bash. Adjust per trust level.
-  "permission": {
-    "awoki_cross_project_code_search": "ask",
-    "edit": "ask",
-    "bash": "ask",
-    "todowrite": "allow",
-    "skill": {
-      "*": "allow"
-    }
-  },
+  "permissions": [
+    // MCP's effective <server>_<tool> identity is checked inside Code Mode too.
+    { "action": "awoki_cross_project_code_search", "resource": "*", "effect": "ask" },
+    { "action": "external_directory", "resource": "*", "effect": "ask" },
+    { "action": "edit", "resource": "*", "effect": "ask" },
+    { "action": "shell", "resource": "*", "effect": "ask" },
+    { "action": "todowrite", "resource": "*", "effect": "allow" },
+    { "action": "skill", "resource": "*", "effect": "allow" }
+  ],
+
+  "experimental": { "todo": true },
 
   "compaction": {
     "auto": true,
-    "prune": false,
-    "reserved": 10000
+    // V2 ignores prune: false. A token budget is lossy, not a no-pruning switch.
+    "keep": { "tokens": 15000 },
+    "buffer": 10000
   },
 
   "watcher": {

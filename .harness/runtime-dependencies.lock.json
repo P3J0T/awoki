@@ -4,16 +4,18 @@
   "update_policy": "OpenCode resolves at image build according to the selected latest|safe policy; the resolved CLI/plugin/SDK versions are recorded inside the immutable image. Other critical runtime defaults remain reviewed here.",
   "critical_runtime": {
     "opencode_cli": {
-      "package": "opencode-ai",
+      "package": "@opencode/cli",
+      "expected_major": 2,
+      "tested_version": "2.4.1",
       "source": "npm",
       "build_file": "Dockerfile.opencode",
       "install_policy": "latest-by-default-or-explicit-safe-version",
       "default_channel": "latest",
       "safe_version_source": "operator supplied AWOKI_OPENCODE_SAFE_VERSION / --opencode-safe VERSION",
-      "compatibility_note": "Fresh Awoki OpenCode image builds resolve the current npm latest unless safe mode supplies an exact version. The resolved version is recorded in /usr/local/share/awoki/opencode-runtime.json. Auto-update remains disabled inside a running container. The runtime compatibility gate also requires the resolved CLI to expose the reviewed web/attach authentication surfaces used by Awoki shared-backend mode."
+      "compatibility_note": "Fresh Awoki OpenCode image builds resolve the current npm latest unless safe mode supplies an exact version. The resolved version is recorded in /usr/local/share/awoki/opencode-runtime.json. Auto-update remains disabled inside a running container. The runtime compatibility gate also requires the resolved CLI to expose the reviewed foreground serve / --server shared-backend surfaces used by Awoki shared-backend mode."
     },
     "opencode_plugin_api": {
-      "package": "@opencode-ai/plugin",
+      "package": "@opencode/plugin",
       "source": "npm",
       "build_file": ".opencode/plugins/awoki-continuity.ts",
       "install_policy": "match-resolved-opencode-cli",
@@ -21,7 +23,7 @@
       "compatibility_note": "The image build materializes this package at the exact OpenCode CLI version resolved for that image and runs the runtime compatibility gate."
     },
     "opencode_sdk_api": {
-      "package": "@opencode-ai/sdk",
+      "package": "@opencode/client",
       "source": "npm",
       "install_policy": "match-resolved-opencode-cli",
       "compatibility_note": "The image build installs the SDK at the exact resolved OpenCode CLI version and verifies the three package versions agree."

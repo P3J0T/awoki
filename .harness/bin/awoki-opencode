@@ -10,18 +10,50 @@ if [[ -r "$runtime_env_file" && -f "$runtime_env_file" && ! -L "$runtime_env_fil
   source "$runtime_env_file"
 fi
 
+if [[ "${AWOKI_OPENCODE_WEB_USERNAME:-opencode}" != opencode ]]; then
+  echo "[awoki] OpenCode V2 requires AWOKI_OPENCODE_WEB_USERNAME=opencode; update .env and recreate the runtime" >&2
+  exit 2
+fi
+# No ambient credential may shadow the tmpfs secret or reach standalone mode.
+unset OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD OPENCODE_SERVER_USERNAME
+export OPENCODE_DISABLE_AUTOUPDATE=1
+# V2 ignores the legacy mouse/copy environment flags. Preserve tmux-friendly
+# defaults through its supported CLI config without writing user config files.
+if [[ -z "${OPENCODE_CLI_CONFIG_CONTENT:-}" ]]; then
+  export OPENCODE_CLI_CONFIG_CONTENT='{"mouse":false,"terminal":{"copy":"manual"}}'
+fi
+
 case "${AWOKI_OPENCODE_WEB_ENABLED:-1}" in
   1|true|TRUE|yes|YES|on|ON)
-    [[ -r "$password_file" && -f "$password_file" && ! -L "$password_file" ]] || {
-      echo "[awoki] OpenCode Web is enabled but the runtime password file is unavailable" >&2
-      exit 2
-    }
-    export OPENCODE_SERVER_USERNAME="${AWOKI_OPENCODE_WEB_USERNAME:-opencode}"
-    export OPENCODE_SERVER_PASSWORD="$(cat "$password_file")"
-    exec opencode attach "http://127.0.0.1:${AWOKI_OPENCODE_WEB_PORT:-4096}" --dir /awoki "$@"
+    for arg in "$@"; do
+      case "$arg" in
+        --server|--server=*|--standalone|--standalone=*)
+          echo "[awoki] shared backend selection is managed by Awoki; do not override --server or --standalone" >&2
+          exit 2 ;;
+      esac
+    done
+    # Validate before reading so unsafe files cannot expose credentials to the CLI.
+    python3 - "$password_file" <<'PY_SECRET'
+from pathlib import Path
+import stat
+import sys
+path = Path(sys.argv[1])
+if not path.is_file() or path.is_symlink():
+    raise SystemExit(2)
+st = path.stat()
+if stat.S_IMODE(st.st_mode) != 0o600 or st.st_nlink != 1:
+    raise SystemExit(2)
+value = path.read_text(encoding="utf-8")
+if not value or "\n" in value or "\r" in value:
+    raise SystemExit(2)
+PY_SECRET
+    export OPENCODE_PASSWORD="$(cat "$password_file")"
+    cd "${AWOKI_ROOT:-/awoki}"
+    exec opencode --server "http://127.0.0.1:${AWOKI_OPENCODE_WEB_PORT:-4096}" "$@"
     ;;
   0|false|FALSE|no|NO|off|OFF)
-    exec opencode "$@"
+    # Explicit private-server mode never creates the V2 background service.
+    exec opencode --standalone "$@"
     ;;
   *)
     echo "[awoki] invalid AWOKI_OPENCODE_WEB_ENABLED=${AWOKI_OPENCODE_WEB_ENABLED}" >&2

@@ -1,6 +1,6 @@
 PYTHON ?= python3
 
-.PHONY: doctor continuity-doctor dependencies-check dev-preflight install-interactive init layout require-init maintenance-check validate validate-runtime network-monitor-config-check code-search-eval code-search-eval-runtime install install-opencode-ssh opencode-ssh opencode-recreate docker-build docker-up docker-down docker-smoke opencode-ssh-build opencode-ssh-up opencode-ssh-down opencode-ssh-shell opencode-ssh-client-check opencode-web-password ai-config-compile ai-configure ai-model-add ai-key-update ai-config-test opencode-user-config-check opencode-config-reload opencode-auth opencode-runtime-check runtime-config embedding-benchmark reranker-benchmark mcp-local mcp-docker mcp-auto index index-local index-vector index-vector-local burp-status burp-tools burp-validate backup-portable backup-full backup-verify backup-inspect restore test clean package
+.PHONY: doctor continuity-doctor dependencies-check dev-preflight install-interactive init layout require-init maintenance-check validate validate-runtime network-monitor-config-check code-search-eval code-search-eval-runtime install install-opencode-ssh opencode-ssh opencode-recreate docker-build docker-up docker-down docker-smoke opencode-ssh-build opencode-ssh-up opencode-ssh-down opencode-ssh-shell opencode-ssh-client-check opencode-web-password ai-config-compile ai-configure ai-model-add ai-key-update ai-config-test opencode-v2-test opencode-user-config-check opencode-config-reload opencode-auth opencode-runtime-check runtime-config embedding-benchmark reranker-benchmark mcp-local mcp-docker mcp-auto index index-local index-vector index-vector-local burp-status burp-tools burp-validate backup-portable backup-full backup-verify backup-inspect restore test clean package
 
 BACKUP_DIR ?= ../awoki-backups
 BACKUP ?=
@@ -17,6 +17,7 @@ OPENCODE_INSTALL_MODE ?= latest
 OPENCODE_SAFE_VERSION ?=
 AI_CONFIG_ARGS ?=
 AI_MODEL_ARGS ?=
+OPENCODE_V2_TEST_ARGS ?=
 
 truthy = $(filter 1 true yes on,$(strip $(1)))
 backup_common_flags = $(if $(call truthy,$(BACKUP_INCLUDE_OPENCODE_STATE)),--include-opencode-state,) $(if $(call truthy,$(BACKUP_INCLUDE_SECRETS)),--include-secrets,) $(if $(call truthy,$(BACKUP_ALLOW_LIVE)),--allow-live,) $(if $(call truthy,$(BACKUP_STOP_CONTAINERS)),--stop-containers,)
@@ -94,7 +95,6 @@ validate:
 		.harness/bin/opencode-ssh-entrypoint \
 		.harness/bin/run-opencode-ssh \
 		.harness/bin/recreate-opencode-runtime \
-		.harness/bin/opencode-runtime-compat-check \
 		run-opencode.sh \
 		open-lavish.sh
 	@if command -v docker >/dev/null 2>&1 && .harness/bin/awoki-compose version >/dev/null 2>&1; then .harness/bin/awoki-compose config >/dev/null && .harness/bin/awoki-compose -f docker-compose.opencode.yml config >/dev/null; else echo "Docker Compose not available; skipping compose config validation"; fi
@@ -154,6 +154,7 @@ docker-down:
 opencode-ssh-build:
 	@case "$(OPENCODE_INSTALL_MODE)" in latest|safe) ;; *) echo "OPENCODE_INSTALL_MODE must be latest or safe" >&2; exit 2;; esac
 	@if [ "$(OPENCODE_INSTALL_MODE)" = safe ] && [ -z "$(OPENCODE_SAFE_VERSION)" ]; then echo "safe mode requires OPENCODE_SAFE_VERSION=<exact version>" >&2; exit 2; fi
+	@if [ "$(OPENCODE_INSTALL_MODE)" = safe ]; then $(PYTHON) .harness/bin/opencode-version --validate-safe "$(OPENCODE_SAFE_VERSION)" >/dev/null; fi
 	@set -- awoki-opencode-ssh; if [ "$$(.harness/bin/awoki-compose --monitor-enabled)" = 1 ]; then set -- "$$@" awoki-netmon; fi; AWOKI_OPENCODE_INSTALL_MODE="$(OPENCODE_INSTALL_MODE)" AWOKI_OPENCODE_SAFE_VERSION="$(OPENCODE_SAFE_VERSION)" AWOKI_OPENCODE_RESOLVE_TOKEN="$$(date -u +%Y%m%dT%H%M%S)-$$$$" .harness/bin/awoki-compose -f docker-compose.opencode.yml build "$$@"
 
 opencode-ssh-up: require-init
@@ -186,6 +187,9 @@ ai-key-update:
 ai-config-test:
 	@$(PYTHON) .harness/provider_contract_probe.py
 
+opencode-v2-test:
+	$(PYTHON) .harness/tests/opencode_v2_native/run.py --suite all $(OPENCODE_V2_TEST_ARGS)
+
 opencode-user-config-check:
 	@.harness/bin/opencode-user-config-check
 
@@ -196,21 +200,21 @@ opencode-config-reload: opencode-user-config-check
 		echo "[awoki] OpenCode user config is valid; runtime is not running, so the next start will load it."; \
 	else \
 		.harness/bin/awoki-compose -f docker-compose.opencode.yml exec -T -u op \
-			-e HOME=/home/op -e OPENCODE_CONFIG_DIR=/awoki/.opencode \
-			awoki-opencode-ssh opencode debug config >/dev/null; \
+			-e HOME=/home/op -e OPENCODE_CONFIG_DIR=/home/op/.config/opencode \
+			awoki-opencode-ssh awoki-opencode debug config >/dev/null; \
 		echo "[awoki] restarting OpenCode SSH/Web service to reload user provider/model configuration..."; \
 		.harness/bin/awoki-compose -f docker-compose.opencode.yml restart awoki-opencode-ssh; \
 		.harness/bin/run-opencode-ssh; \
 		.harness/bin/awoki-compose -f docker-compose.opencode.yml exec -T -u op \
-			-e HOME=/home/op -e OPENCODE_CONFIG_DIR=/awoki/.opencode \
-			awoki-opencode-ssh opencode debug config >/dev/null; \
+			-e HOME=/home/op -e OPENCODE_CONFIG_DIR=/home/op/.config/opencode \
+			awoki-opencode-ssh awoki-opencode debug config >/dev/null; \
 		$(MAKE) opencode-runtime-check; \
 	fi
 
 opencode-auth:
 	.harness/bin/awoki-compose -f docker-compose.opencode.yml exec -u op \
-		-e HOME=/home/op -e OPENCODE_CONFIG_DIR=/awoki/.opencode \
-		awoki-opencode-ssh opencode auth login
+		-e HOME=/home/op -e OPENCODE_CONFIG_DIR=/home/op/.config/opencode \
+		awoki-opencode-ssh awoki-opencode auth login
 	@$(MAKE) opencode-config-reload
 
 opencode-runtime-check:
@@ -220,7 +224,7 @@ opencode-runtime-check:
 		/awoki/.harness/bin/opencode-runtime-compat-check
 	@.harness/bin/awoki-compose -f docker-compose.opencode.yml exec -T -u op awoki-opencode-ssh bash -lc '\
 		case "$${AWOKI_OPENCODE_WEB_ENABLED:-1}" in 1|true|TRUE|yes|YES|on|ON) \
-		  /awoki/.harness/bin/opencode-web-health --url "http://127.0.0.1:$${AWOKI_OPENCODE_WEB_PORT:-4096}" --username "$${AWOKI_OPENCODE_WEB_USERNAME:-opencode}" --password-file /run/awoki/opencode-web-password ;; \
+		  /awoki/.harness/bin/opencode-web-health --url "http://127.0.0.1:$${AWOKI_OPENCODE_WEB_PORT:-4096}" --username "$${AWOKI_OPENCODE_WEB_USERNAME:-opencode}" --password-file /run/awoki/opencode-web-password --expected-version "$$(/awoki/.harness/bin/opencode-version)" ;; \
 		esac'
 	.harness/bin/awoki-compose -f docker-compose.opencode.yml exec -T -u op awoki-opencode-ssh \
 		/awoki/.harness/bin/awoki-runtime-env --profile qdrant -- bash -lc 'set -euo pipefail; \

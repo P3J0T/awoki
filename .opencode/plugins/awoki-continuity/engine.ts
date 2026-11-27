@@ -1,9 +1,11 @@
-import type { Plugin } from "@opencode-ai/plugin"
-// OpenCode compatibility is resolved at image build: CLI, @opencode-ai/plugin, and @opencode-ai/sdk are materialized at one version and runtime-checked.
+// Internal continuity engine. The V2 adapter owns admission and host contracts.
+// Legacy transcript operations are exercised only by the isolated regression adapter.
 import { join } from "node:path"
 
-export const AwokiContinuity: Plugin = async ({ client, directory }) => {
+export const createContinuityEngine = async ({ client, directory, terminalAttribution = "legacy" }: {client: any; directory: string; terminalAttribution?: "legacy" | "unavailable"}) => {
+  let disposed = false
   const bridge = join(directory, ".harness", "opencode_events.py")
+  const ownedBridges = new Set<() => void>()
   const sessionAwareTools = new Set([
     "project_open",
     "project_repo_add",
@@ -171,6 +173,23 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
 
   const timers = new Map<string, ReturnType<typeof setTimeout>>()
   const idleSessions = new Set<string>()
+  const authorityEpochs = new Map<string, object>()
+  const deletedSessions = new Set<string>()
+  const resuming = new Set<string>()
+  const ambiguousAdmissions = new Map<string, number>()
+  const authorityEpoch = (sid: string) => {
+    let epoch = authorityEpochs.get(sid)
+    if (!epoch) {epoch = {}; authorityEpochs.set(sid, epoch)}
+    return epoch
+  }
+  const invalidateAuthority = (sid: string, deleted = false) => {
+    authorityEpochs.set(sid, {})
+    idleSessions.delete(sid)
+    clearTimer(sid)
+    if (deleted) deletedSessions.add(sid)
+  }
+  const currentAuthority = (sid: string, epoch: object) =>
+    !disposed && !deletedSessions.has(sid) && authorityEpochs.get(sid) === epoch
   type AssistantTurnState = {
     sessionID: string; messageID: string; finish: string; hasReasoning: boolean; hasText: boolean; hasTool: boolean;
     providerID: string; modelID: string; agentMode: string; errorType: string;
@@ -198,7 +217,8 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
   const seenUsersBySession = new Map<string, Set<string>>()
   const idleLookups = new Map<string, Promise<void>>()
   const userRegistrations = new Map<string, Promise<Record<string, any>>>()
-  type UserPersistence = { messageID: string; attempts: number; durable: boolean; inFlight?: Promise<Record<string, any>> }
+  const persistingUsers = new Map<string, Promise<Record<string, any>>>()
+  type UserPersistence = { messageID: string; attempts: number; durable: boolean }
   const userPersistence = new Map<string, UserPersistence>()
   const bridgeSucceeded = Symbol("bridgeSucceeded")
   const recoveryReminders = new Map<string, string>()
@@ -217,6 +237,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
   ])
 
   const log = async (level: "debug" | "info" | "warn" | "error", message: string, extra: Record<string, unknown> = {}) => {
+    if (disposed) return
     let timeout: ReturnType<typeof setTimeout> | undefined
     try {
       await Promise.race([
@@ -231,13 +252,24 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
   }
 
   const runBridge = async (args: string[], payload?: Record<string, unknown>): Promise<Record<string, any> & {[bridgeSucceeded]?: boolean}> => {
+    if (disposed) return {}
+    let cancel: (() => void) | undefined
     let timeout: ReturnType<typeof setTimeout> | undefined
     try {
       const proc = Bun.spawn(["python3", bridge, ...args], {
         cwd: directory,
+        env: {HOME: process.env.HOME || "/", PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+          TMPDIR: process.env.TMPDIR || "/tmp", LANG: process.env.LANG || "C.UTF-8"},
         stdin: payload ? new Blob([JSON.stringify(payload)]) : "ignore",
         stdout: "pipe",
         stderr: "pipe",
+      })
+      const cancelled = new Promise<never>((_, reject) => {
+        cancel = () => {
+          try {proc.kill("SIGKILL")} catch { /* Already exited. */ }
+          reject(new Error("Awoki event bridge cancelled on unload"))
+        }
+        ownedBridges.add(cancel)
       })
       const completed = Promise.all([
         new Response(proc.stdout).text(),
@@ -245,7 +277,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
         proc.exited,
       ])
       const [stdout, stderr, exitCode] = await Promise.race([
-        completed,
+        completed, cancelled,
         new Promise<never>((_, reject) => {
           timeout = setTimeout(() => {
             try { proc.kill("SIGKILL") } catch { /* The process may have already exited. */ }
@@ -265,6 +297,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
       await log("warn", "Awoki event bridge raised an error", { error: String(error) })
       return {}
     } finally {
+      if (cancel) ownedBridges.delete(cancel)
       if (timeout) clearTimeout(timeout)
     }
   }
@@ -373,36 +406,46 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
     seenUsersBySession.set(sid, seen)
   }
 
-  const persistObservedUser = async (sid: string, mid: string) => {
+  const persistObservedUser = (sid: string, mid: string): Promise<Record<string, any>> => {
     const state = userPersistence.get(sid)
-    if (!state || state.messageID !== mid || latestUserBySession.get(sid) !== mid) return {}
-    if (state.inFlight) return state.inFlight
-    if (state.durable || state.attempts >= 2) return {}
-    const priorRegistration = userRegistrations.get(sid)
+    if (!state || state.messageID !== mid || latestUserBySession.get(sid) !== mid
+        || disposed || deletedSessions.has(sid)) return Promise.resolve({})
+    const active = persistingUsers.get(sid)
+    if (active) return active
+    if (state.durable || state.attempts >= 2) return Promise.resolve({})
     const registration = (async () => {
-      // Preserve observed human ordering without replaying a stale failed write
-      // over a newer user. A duplicate event/idle permits one retry, never a loop.
-      await priorRegistration
-      if (userPersistence.get(sid) !== state || latestUserBySession.get(sid) !== mid) return {}
-      state.attempts++
-      const result = await runBridge(["user-turn", "--session-id", sid, "--message-id", mid])
-      if (result[bridgeSucceeded] && ["marked", "unchanged"].includes(result.status)
-          && ["user_turn_recorded", "recovery_attempt_recorded", "duplicate"].includes(result.agent_runtime?.status)
-          && result.agent_runtime?.current_turn?.user_message_id === mid) state.durable = true
+      // One running write and one coalesced latest state per session. Intake
+      // never grows a promise chain behind a wedged bridge. Do not auto-retry a
+      // failed current write; only duplicate/idle observation permits retry #2.
+      let result: Record<string, any> & {[bridgeSucceeded]?: boolean} = {}
+      while (!disposed && !deletedSessions.has(sid)) {
+        const current = userPersistence.get(sid)
+        if (!current || current.durable || current.attempts >= 2
+            || latestUserBySession.get(sid) !== current.messageID) break
+        current.attempts++
+        result = await runBridge(["user-turn", "--session-id", sid, "--message-id", current.messageID])
+        if (result[bridgeSucceeded] && ["marked", "unchanged"].includes(result.status)
+            && ["user_turn_recorded", "recovery_attempt_recorded", "duplicate"].includes(result.agent_runtime?.status)
+            && result.agent_runtime?.current_turn?.user_message_id === current.messageID) current.durable = true
+        if (userPersistence.get(sid) === current) break
+      }
       return result
     })()
-    state.inFlight = registration
+    persistingUsers.set(sid, registration)
     userRegistrations.set(sid, registration)
-    try { return await registration } finally {
-      if (state.inFlight === registration) state.inFlight = undefined
-    }
+    void registration.finally(() => {
+      if (persistingUsers.get(sid) === registration) persistingUsers.delete(sid)
+    })
+    return registration
   }
 
-  const registerUser = async (sid: string, info: any, fromEvent = false) => {
+  const registerUser = (sid: string, info: any, fromEvent = false) => {
     const mid = info?.id
     if (!sid || info?.sessionID !== sid || info?.role !== "user" || typeof mid !== "string" || !mid) return
     const seen = seenUsersBySession.get(sid) ?? new Set<string>()
     if (seen.has(mid)) return persistObservedUser(sid, mid)
+    if (disposed || deletedSessions.has(sid)) return
+    invalidateAuthority(sid)
     compactions.delete(sid)
     recoveryEpochs.set(sid, {})
     if (!fromEvent) {
@@ -418,7 +461,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
     latestUserBySession.set(sid, mid)
     unknownTodoUsers.delete(sid)
     userPersistence.set(sid, {messageID: mid, attempts: 0, durable: false})
-    await persistObservedUser(sid, mid)
+    return persistObservedUser(sid, mid)
   }
 
   const syntheticContinuation = (data: any, sid: string, mid: string): boolean => Boolean(
@@ -557,7 +600,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
         const info = data?.info
         if (!stillCurrent() || !info || info.id !== mid || info.sessionID !== sid || info.role !== "assistant"
             || typeof info.parentID !== "string" || !info.parentID || !Array.isArray(data.parts)
-            || data.parts.some(part => !part || typeof part !== "object" || typeof part.type !== "string"
+            || data.parts.some((part: any) => !part || typeof part !== "object" || typeof part.type !== "string"
               || part.sessionID !== sid || part.messageID !== mid
               || ((part.type === "text" || part.type === "reasoning") && typeof part.text !== "string")
               || (part.type === "tool" && (!part.state || typeof part.state !== "object"
@@ -599,7 +642,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
         assistantTurns.set(mid, fresh)
         updateMessageState(sid, info, false)
         for (const part of data.parts) updatePartState({ part }, false)
-        fresh.toolExecutionsCompleted = data.parts.filter(part => part.type === "tool" && part.state.status === "completed").length
+        fresh.toolExecutionsCompleted = data.parts.filter((part: any) => part.type === "tool" && part.state.status === "completed").length
       } catch {
         // SDK/API errors do not justify a guessed terminal receipt or transcript scan.
       }
@@ -734,6 +777,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
     if (idleSessions.has(sid)) return true
     try {
       const sessionApi = client.session as any
+      if (typeof sessionApi.idle === "function") return await sessionApi.idle(sid) === true
       if (typeof sessionApi.status !== "function") return false
       const response = await sessionApi.status()
       const data = response?.data ?? response
@@ -767,7 +811,9 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
   }
 
   const syncContinuation = async (sid: string): Promise<void> => {
+    const epoch = authorityEpoch(sid)
     const result = await runBridge(["continuation-status", "--session-id", sid])
+    if (!currentAuthority(sid, epoch)) return
     if (result.status !== "ok") {
       clearTimer(sid)
       return
@@ -776,55 +822,103 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
   }
 
   const resumeIfIdle = async (sid: string): Promise<void> => {
-    if (!(await explicitSessionIdle(sid))) {
-      // Do not interrupt active/ad-hoc work. The next session.idle event will retry.
-      clearTimer(sid)
-      return
-    }
-    const claim = await runBridge(["continuation-claim", "--session-id", sid])
-    if (claim.status !== "due") {
-      if (claim.status === "scope_conflict") {
-        clearTimer(sid)
-        await log("info", "Continuation held because another project is attached", { sessionID: sid })
+    const epoch = authorityEpoch(sid)
+    if (!currentAuthority(sid, epoch) || resuming.has(sid)) return
+    resuming.add(sid)
+    clearTimer(sid)
+    try {
+      if (!(await explicitSessionIdle(sid)) || !currentAuthority(sid, epoch)) return
+      const claim = await runBridge(["continuation-claim", "--session-id", sid])
+      if (claim.status !== "due") {
+        if (currentAuthority(sid, epoch) && claim.status !== "scope_conflict")
+          armContinuation(sid, continuationRecord(claim))
         return
       }
       const record = continuationRecord(claim)
-      if (record && Object.keys(record).length) armContinuation(sid, record)
-      return
-    }
-    const record = continuationRecord(claim)
-    const generation = Number(record.generation || 0)
-    idleSessions.delete(sid)
-    clearTimer(sid)
-    try {
-      await client.session.prompt({
-        path: { id: sid },
-        body: { parts: [{ type: "text", text: continuationPrompt(record) }] },
-      })
-    } catch (error) {
-      await log("warn", "Best-effort continuation prompt failed", { sessionID: sid, error: String(error) })
-      await runBridge([
-        "continuation-release", "--session-id", sid, "--generation", String(generation),
-        "--retry-seconds", "60", "--reason", "opencode_prompt_failed",
-      ])
-      await syncContinuation(sid)
-      return
-    }
-    const after = await runBridge(["continuation-status", "--session-id", sid])
-    const afterRecord = continuationRecord(after)
-    if (after.status === "ok" && Number(afterRecord.generation || 0) === generation && afterRecord.status === "claimed") {
-      // Model returned without checkpointing/rescheduling/finalizing. Retry only a
-      // bounded number of times; continuations.py enforces the attempt limit.
-      await runBridge([
-        "continuation-release", "--session-id", sid, "--generation", String(generation),
-        "--retry-seconds", "60", "--reason", "resume_prompt_completed_without_checkpoint",
-      ])
-    }
-    await syncContinuation(sid)
+      const generation = Number(record.generation || 0)
+      // A delayed claim response is not present authority. Verify the exact
+      // canonical claim as well as the session epoch across *every* await.
+      const status = await runBridge(["continuation-status", "--session-id", sid])
+      const ownedClaim = (status: Record<string, any>) => {
+        const current = continuationRecord(status)
+        // Passive status.scope_conflict omits claim_due's attached-origin
+        // detachment rule. Require complete scope fields, not a missing flag.
+        const expected = current.project_id, origin = current.origin_project_id
+        const attached = status.current_project_id
+        return status.status === "ok" && status.scope_conflict === false
+          && typeof expected === "string" && expected.length > 0
+          && typeof origin === "string" && typeof attached === "string"
+          && (attached ? attached === expected : origin === "")
+          && current.status === "claimed" && generation > 0
+          && ["generation", "continuation_id", "claimed_at", "lease_until"].every(key =>
+            record[key] !== undefined && record[key] === current[key])
+      }
+      if (!ownedClaim(status)) return
+      if (!currentAuthority(sid, epoch)) {
+        // Never release a replacement generation or resurrect a deleted session.
+        // Human/activity invalidation releases only the confirmed owned generation;
+        // no timer is rearmed here. Deletion owns canonical cancellation instead.
+        if (!disposed && !deletedSessions.has(sid)) await runBridge([
+          "continuation-release", "--session-id", sid, "--generation", String(generation),
+          "--retry-seconds", "60", "--reason", "session_authority_changed",
+        ])
+        return
+      }
+      if (!(await explicitSessionIdle(sid)) || !currentAuthority(sid, epoch)) return
+      // Final idle lookup is asynchronous too: a canonical caller in another
+      // process/session can detach without changing this host's local epoch.
+      const finalStatus = await runBridge(["continuation-status", "--session-id", sid])
+      if (!ownedClaim(finalStatus) || !currentAuthority(sid, epoch)) return
+      idleSessions.delete(sid)
+      try {
+        const admission = await client.session.prompt({
+          path: { id: sid },
+          body: { parts: [{ type: "text", text: continuationPrompt(record) }] },
+        })
+        if (terminalAttribution === "unavailable" && admission?.admitted !== true) {
+          ambiguousAdmissions.set(sid, generation)
+          return
+        }
+        if (!currentAuthority(sid, epoch)) return
+        if (admission?.admitted === true) {
+          // Admission is not completion. Retain the canonical bounded lease.
+          await syncContinuation(sid)
+          return
+        }
+      } catch (error) {
+        if (terminalAttribution === "unavailable") {
+          // Once issued, even a rejected Promise can have admitted synthetic
+          // work. Keep the claim; never release/retry this ambiguous generation.
+          ambiguousAdmissions.set(sid, generation)
+          return
+        }
+        if (!currentAuthority(sid, epoch)) return
+        await log("warn", "Best-effort continuation prompt failed", {sessionID: sid, error: String(error)})
+        await runBridge([
+          "continuation-release", "--session-id", sid, "--generation", String(generation),
+          "--retry-seconds", "60", "--reason", "opencode_prompt_failed",
+        ])
+        if (currentAuthority(sid, epoch)) await syncContinuation(sid)
+        return
+      }
+      const after = await runBridge(["continuation-status", "--session-id", sid])
+      const afterRecord = continuationRecord(after)
+      if (!currentAuthority(sid, epoch)) return
+      if (after.status === "ok" && Number(afterRecord.generation || 0) === generation && afterRecord.status === "claimed") {
+        await runBridge([
+          "continuation-release", "--session-id", sid, "--generation", String(generation),
+          "--retry-seconds", "60", "--reason", "resume_prompt_completed_without_checkpoint",
+        ])
+      }
+      if (currentAuthority(sid, epoch)) await syncContinuation(sid)
+    } finally {resuming.delete(sid)}
   }
 
   const pollContinuation = async (sid: string): Promise<void> => {
+    const epoch = authorityEpoch(sid)
+    if (!currentAuthority(sid, epoch)) return
     const result = await runBridge(["continuation-poll", "--session-id", sid])
+    if (!currentAuthority(sid, epoch)) return
     const record = continuationRecord(result)
     if (result.status === "ready") {
       await resumeIfIdle(sid)
@@ -839,8 +933,9 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
 
   function armContinuation(sid: string, record: Record<string, any>): void {
     clearTimer(sid)
-    if (!sid || !record || record.auto_resume === false) return
+    if (disposed || deletedSessions.has(sid) || !sid || !record || record.auto_resume === false) return
     const status = String(record.status || "")
+    if (ambiguousAdmissions.get(sid) === Number(record.generation || 0)) return
     if (["done", "cancelled", "blocked"].includes(status)) return
     if (status === "ready") {
       const due = timestampMs(record.not_before)
@@ -855,6 +950,9 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
       return
     }
     if (status === "claimed") {
+      // V2 cannot prove whether a pre-restart claim already committed a host
+      // admission. Require explicit reconciliation instead of a duplicate wake.
+      if (terminalAttribution === "unavailable") return
       // Recover cleanly after an OpenCode/plugin restart or a prompt process dying
       // mid-claim. The Python state machine turns an expired lease back into ready.
       const due = timestampMs(record.lease_until)
@@ -865,21 +963,30 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
   }
 
   const restorePendingContinuations = async () => {
+    const epochs = new Map(authorityEpochs)
     const result = await runBridge(["continuation-pending"])
     const pending = Array.isArray(result.pending) ? result.pending : []
     for (const row of pending) {
       const sid = typeof row?.session_id === "string" ? row.session_id : ""
-      if (!sid) continue
+      if (!sid || authorityEpochs.get(sid) !== epochs.get(sid)) continue
       armContinuation(sid, row.continuation || {})
     }
   }
 
   // Restore durable timers after OpenCode/plugin restart. A job may have finished
   // while OpenCode was closed; the first local poll observes that transition.
-  setTimeout(() => void restorePendingContinuations(), 50)
+  const bootstrap = setTimeout(() => {if (!disposed) void restorePendingContinuations()}, 50)
 
   return {
-    "experimental.chat.messages.transform": async (_input, output) => {
+    dispose: () => {disposed = true; clearTimeout(bootstrap); for (const sid of timers.keys()) clearTimer(sid); for (const cancel of ownedBridges) cancel(); ownedBridges.clear()},
+    bridge: runBridge,
+    acknowledged: (result: Record<string, unknown>) => Object.getOwnPropertyDescriptor(result, bridgeSucceeded)?.value === true,
+    restoreAcceptance: (sid: string) => {acceptanceSessions.add(sid)},
+    authorityBoundary: invalidateAuthority,
+    created: (sid: string) => {deletedSessions.delete(sid); invalidateAuthority(sid)},
+    retryHuman: persistObservedUser,
+    observedHuman: (sid: string) => pendingUserChecks.has(sid) || unknownTodoUsers.has(sid) ? "" : latestUserBySession.get(sid) || "",
+    "recoverLegacyTranscript": async (_input: unknown, output: any) => {
       // A compaction prompt can be replaced by another plugin. Recover from the
       // actual resumed transcript, without another system message or prompt RPC.
       // This output is the transient model input, not a persisted chat update.
@@ -888,7 +995,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
       const sid = messages.at(-1)?.info?.sessionID
       if (typeof sid !== "string" || !sid || messages.some(row => !row?.info || row.info.sessionID !== sid
           || typeof row.info.id !== "string" || !row.info.id || !Array.isArray(row.parts)
-          || row.parts.some(part => !part || part.sessionID !== sid || part.messageID !== row.info.id))) return
+          || row.parts.some((part: any) => !part || part.sessionID !== sid || part.messageID !== row.info.id))) return
       let summaryIndex = -1
       for (let index = messages.length - 1; index >= 0; index--) {
         const info = messages[index].info
@@ -906,7 +1013,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
       const following = messages.slice(summaryIndex + 1)
       // A newer marker means this is input to another summarizer, not resumed
       // investigation. Its tools are disabled, so do not inject a tool request.
-      if (following.some(row => row.parts.some(part => part.type === "compaction"))) return
+      if (following.some(row => row.parts.some((part: any) => part.type === "compaction"))) return
       const user = [...following].reverse().find(row => row.info.role === "user")
       let targetIndex = user ? messages.indexOf(user) : -1
       if (!user) {
@@ -915,13 +1022,13 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
         // summarization removes prior pairs from its own selected input.
         const marker = messages.slice(0, summaryIndex).find(row => row.info.role === "user"
           && row.info.id === summary.parentID && row.parts.length > 0
-          && row.parts.every(part => part.type === "compaction"))
+          && row.parts.every((part: any) => part.type === "compaction"))
         if (!marker) return
         targetIndex = summaryIndex
       }
       const target = messages[targetIndex]
       const reminderID = `${summary.id}_awoki_recovery`
-      if (target.parts.some(part => part.id === reminderID)) {
+      if (target.parts.some((part: any) => part.id === reminderID)) {
         recoveryReminders.set(sid, summary.id)
         return
       }
@@ -940,7 +1047,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
         row?.info?.role === "assistant" && row.info.finish,
         row?.info?.role === "assistant" && row.info.time?.completed,
         row?.info?.role === "assistant" && Boolean(row.info.error),
-        Array.isArray(row?.parts) ? row.parts.map(part => [part?.id, part?.type, part?.sessionID, part?.messageID]) : null]))
+        Array.isArray(row?.parts) ? row.parts.map((part: any) => [part?.id, part?.type, part?.sessionID, part?.messageID]) : null]))
       const originalIdentity = identity()
       const read: RecoveryRead = priorRead && priorRead.summaryID === summary.id ? priorRead : {summaryID: summary.id, pending: true}
       recoveryReads.set(sid, read)
@@ -968,30 +1075,30 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
       recoveryReminders.set(sid, summary.id)
     },
 
-    "chat.message": async (input, output) => {
+    "acceptedHuman": (input: any, output: any) => {
       const parts = output.parts
       if (parts?.length && (parts.every((part: any) => part.type === "compaction")
           || parts.every((part: any) => part.type === "text" && part.synthetic === true
             && part.metadata?.compaction_continue === true))) return
-      await registerUser(input.sessionID, output.message)
+      return registerUser(input.sessionID, output.message)
     },
 
-    "experimental.text.complete": async (input) => {
+    "observeTextComplete": async (input: any) => {
       const state = observeAssistant(input.sessionID, input.messageID)
       if (state) state.textCompleteSeen = true
     },
 
-    "tool.execute.before": async (input, output) => {
+    "beforeTool": async (input: any, output: any) => {
       const rawTool = String(input.tool || "")
-      const tool = normalizeTool(rawTool)
+      const tool = typeof input.normalizedTool === "string" ? input.normalizedTool : normalizeTool(rawTool)
       // Some host versions supply a top-level messageID on tool hooks. Never
       // derive identity from tool arguments, output text or arbitrary metadata.
       observeAssistant(input.sessionID, (input as any).messageID)
-      if (input.sessionID) idleSessions.delete(input.sessionID)
+      if (input.sessionID) invalidateAuthority(input.sessionID)
       if (input.sessionID && acceptanceSessions.has(input.sessionID) && !acceptanceControlTools.has(tool)) {
         await runBridge([
           "acceptance-tool", "--session-id", input.sessionID,
-          "--tool", tool || rawTool || "unknown", "--tool-class", toolClass(rawTool, tool), "--phase", "started",
+          "--tool", input.receiptTool || tool || rawTool || "unknown", "--tool-class", input.toolClassOverride || toolClass(rawTool, tool), "--phase", "started",
         ])
       }
       if (sessionAwareTools.has(tool) && input.sessionID && !output.args.session_id) {
@@ -1007,10 +1114,10 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
       }
     },
 
-    "tool.execute.after": async (input) => {
+    "afterTool": async (input: any) => {
       if (!input.sessionID) return
       const rawTool = String(input.tool || "")
-      const tool = normalizeTool(rawTool)
+      const tool = typeof input.normalizedTool === "string" ? input.normalizedTool : normalizeTool(rawTool)
       observeAssistant(input.sessionID, (input as any).messageID)
       if (acceptanceObservableOrchestrationTools.has(tool)) {
         acceptanceSessions.add(input.sessionID)
@@ -1018,7 +1125,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
       if (acceptanceSessions.has(input.sessionID) && !acceptanceControlTools.has(tool)) {
         await runBridge([
           "acceptance-tool", "--session-id", input.sessionID,
-          "--tool", tool || rawTool || "unknown", "--tool-class", toolClass(rawTool, tool), "--phase", "completed",
+          "--tool", input.receiptTool || tool || rawTool || "unknown", "--tool-class", input.toolClassOverride || toolClass(rawTool, tool), "--phase", "completed",
         ])
       }
       const mid = latestAssistantBySession.get(input.sessionID)
@@ -1043,12 +1150,13 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
       ])
     },
 
-    event: async ({ event }) => {
+    event: async ({ event }: {event: any}) => {
       // The default SDK also exposes deletion as properties.info.id. Limit this
       // fallback to a session lifecycle event, never a generic message/part ID.
       const sid = sessionID(event) || (event.type === "session.deleted" && typeof (event as any)?.properties?.info?.id === "string"
         ? (event as any).properties.info.id : "")
       if (!sid) return
+      const epoch = authorityEpoch(sid)
       if (event.type === "file.edited" || event.type === "file.watcher.updated") {
         idleSessions.delete(sid)
         await runBridge(["activity", "--session-id", sid, "--event", event.type, "--path", filePath(event)])
@@ -1063,8 +1171,9 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
         // bridge write completes. An unclassified user or fresh plugin instance
         // cannot supply a known observation-time human boundary. The native
         // event itself does not identify the upstream tool invocation.
-        const sourceUserMessageID = pendingUserChecks.has(sid) || unknownTodoUsers.has(sid)
-          ? "" : latestUserBySession.get(sid) || ""
+        const sourceUserMessageID = typeof (event as any).properties?.observedHuman === "string"
+          ? (event as any).properties.observedHuman
+          : pendingUserChecks.has(sid) || unknownTodoUsers.has(sid) ? "" : latestUserBySession.get(sid) || ""
         const registration = sourceUserMessageID ? userRegistrations.get(sid) : undefined
         // A legitimate current-turn update may arrive while its human's durable
         // registration is still pending. Later humans must not change this ID.
@@ -1100,20 +1209,27 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
       } else if (event.type === "session.status") {
         // Session metadata updates can follow idle while exact reads are in
         // flight. Only execution status and actual activity invalidate idle.
-        idleSessions.delete(sid)
+        invalidateAuthority(sid)
       } else if (event.type === "session.idle") {
         idleSessions.add(sid)
-        await recordTerminalTurn(sid)
+        if (terminalAttribution === "legacy") await recordTerminalTurn(sid)
+        else {
+          const human = latestUserBySession.get(sid)
+          if (human) await persistObservedUser(sid, human)
+        }
+        if (!currentAuthority(sid, epoch)) return
         await runBridge(["checkpoint", "--session-id", sid, "--reason", "session.idle"])
-        await syncContinuation(sid)
+        if (currentAuthority(sid, epoch)) await syncContinuation(sid)
       } else if (event.type === "session.compacted") {
         const witness = compactions.get(sid)
         if (witness?.summaryMessageID && witness.markerMessageID
             && witness.userMessageID === latestUserBySession.get(sid)) witness.compacted = true
         await runBridge(["compacted", "--session-id", sid])
+        if (!currentAuthority(sid, epoch)) return
         await runBridge(["checkpoint", "--session-id", sid, "--reason", "session.compacted", "--force"])
-        await syncContinuation(sid)
+        if (currentAuthority(sid, epoch)) await syncContinuation(sid)
       } else if (event.type === "session.deleted") {
+        invalidateAuthority(sid, true)
         idleSessions.delete(sid)
         acceptanceSessions.delete(sid)
         const mid = latestAssistantBySession.get(sid)
@@ -1137,7 +1253,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
       }
     },
 
-    "experimental.compaction.autocontinue": async (input, output) => {
+    "observeLegacyAutocontinue": async (input: any, output: any) => {
       const sid = input.sessionID
       const witness = compactions.get(sid)
       const summaryID = latestAssistantBySession.get(sid)
@@ -1165,7 +1281,7 @@ export const AwokiContinuity: Plugin = async ({ client, directory }) => {
       }
     },
 
-    "experimental.session.compacting": async (input, output) => {
+    "compacting": async (input: any, output: any) => {
       const sid = sessionID(input)
       if (!sid) return
       const user = latestUserBySession.get(sid)

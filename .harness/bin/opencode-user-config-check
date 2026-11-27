@@ -23,7 +23,11 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, sys.argv[2])
-from jsonc import loads, validate_provider_config
+from jsonc import loads
+import runpy
+
+# Keep the compiler and the pre-reload gate on the same narrow V1/V2 contract.
+validate_provider_config = runpy.run_path(str(Path(sys.argv[2]) / "bin/awoki-ai-configure"))["validate_provider_config"]
 
 path = Path(sys.argv[1])
 try:

@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import fcntl
 import getpass
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -19,7 +20,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from jsonc import strip_jsonc as _strip_jsonc, validate_provider_config
+from jsonc import strip_jsonc as _strip_jsonc, validate_provider_config as _validate_v1_providers
 from provider_auth import provider_auth_settings
 
 ENV_KEY_RE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
@@ -29,6 +30,63 @@ HEADER_NAME_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
 class ConfigurationError(ValueError):
     pass
+
+
+def validate_provider_config(config: Any) -> None:
+    """Validate owned V1/V2 provider fields without migrating operator documents."""
+    _validate_v1_providers(config)
+    native = config.get("providers", {})
+    if not isinstance(native, dict):
+        raise ConfigurationError("OpenCode providers configuration must be an object")
+    for provider in native.values():
+        if not isinstance(provider, dict):
+            raise ConfigurationError("each provider must be an object")
+        if "options" in provider or "npm" in provider:
+            raise ConfigurationError("native providers must use package/settings/headers, not V1 fields")
+        settings = provider.get("settings", {})
+        if not isinstance(settings, dict):
+            raise ConfigurationError("provider settings must be an object")
+        # OpenCode 2.4.1 Provider.Settings uses Finite | false for all three.
+        for field in ("timeout", "headerTimeout", "chunkTimeout"):
+            if field not in settings:
+                continue
+            value = settings[field]
+            try:
+                valid = value is False or (type(value) in (int, float) and math.isfinite(value))
+            except OverflowError:
+                valid = False
+            if not valid:
+                raise ConfigurationError(f"native provider settings.{field} must be a finite number or false")
+        _validate_v1_providers({"provider": {"native": {
+            "options": {**settings, "headers": provider.get("headers", {})},
+            "models": provider.get("models", {}),
+        }}})
+
+
+def _renamed_availability_resource(resource: Any, old_id: str, new_id: str) -> Any:
+    """Move exact local references; never reinterpret a wildcard's scope."""
+    if resource == old_id:
+        return new_id
+    if isinstance(resource, str) and ("*" in resource or "?" in resource):
+        # Pinned 2.4.1 Wildcard.match uses only * and ? as metacharacters.
+        # Provider IDs contain no spaces/slashes, so its optional shell-argument
+        # suffix and path normalization cannot affect these two identities.
+        pattern = re.escape(resource.replace("\\", "/")).replace(r"\*", ".*").replace(r"\?", ".")
+        if bool(re.fullmatch(pattern, old_id)) != bool(re.fullmatch(pattern, new_id)):
+            raise ConfigurationError("provider rename changes wildcard availability policy; update it explicitly before renaming")
+    return resource
+
+
+def _provider_map(config: dict[str, Any], provider_id: str) -> tuple[dict[str, Any], bool]:
+    """Keep a saved provider's format; never create an ineffective V1 shadow."""
+    legacy = config.get("provider", {})
+    native = config.get("providers", {})
+    if not isinstance(legacy, dict) or not isinstance(native, dict):
+        raise ConfigurationError("OpenCode provider maps must be objects")
+    if provider_id in native and provider_id in legacy:
+        raise ConfigurationError("provider ID exists in both V1 and V2 maps; resolve the conflict explicitly")
+    is_native = provider_id in native or (provider_id not in legacy and "providers" in config)
+    return config.setdefault("providers" if is_native else "provider", {}), is_native
 
 
 def _decode_env_value(raw: str) -> str:
@@ -92,6 +150,116 @@ def _read_jsonc(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ConfigurationError("existing OpenCode configuration must be an object")
     return value
+
+
+def _object_spans(text: str) -> tuple[dict[str, tuple[int, int, int, int | None]], int]:
+    """Locate object members without discarding the original JSONC trivia."""
+    clean = _strip_jsonc(text)
+    decoder = json.JSONDecoder()
+    cursor = clean.index("{") + 1
+    members = {}
+    while True:
+        while clean[cursor].isspace():
+            cursor += 1
+        if clean[cursor] == "}":
+            return members, cursor
+        start = cursor
+        key, cursor = decoder.raw_decode(clean, cursor)
+        while clean[cursor].isspace():
+            cursor += 1
+        if clean[cursor] != ":":
+            raise ConfigurationError("invalid JSONC object member")
+        cursor += 1
+        while clean[cursor].isspace():
+            cursor += 1
+        value_start = cursor
+        _, end = decoder.raw_decode(clean, cursor)
+        cursor = end
+        while clean[cursor].isspace():
+            cursor += 1
+        # strip_jsonc replaces a trailing comma with whitespace, retaining offsets.
+        trivia = _strip_jsonc("[" + text[end:cursor] + "0]")[1:-2]
+        comma = end + trivia.index(",") if "," in trivia else None
+        if clean[cursor] == ",":
+            comma = cursor
+            cursor += 1
+        if key in members:
+            raise ConfigurationError("duplicate JSONC object key; refusing ambiguous edit")
+        members[key] = (start, value_start, end, comma)
+
+
+def _edit_jsonc(text: str, before: Any, after: Any) -> str:
+    if before == after:
+        return text
+    if isinstance(before, list) and isinstance(after, list) and len(before) == len(after):
+        # Identity-only policy/list edits must retain array-local JSONC trivia.
+        clean = _strip_jsonc(text)
+        decoder = json.JSONDecoder()
+        cursor = clean.index("[") + 1
+        spans = []
+        for _ in before:
+            while clean[cursor].isspace() or clean[cursor] == ",":
+                cursor += 1
+            start = cursor
+            _, cursor = decoder.raw_decode(clean, cursor)
+            spans.append((start, cursor))
+        for (start, end), old, new in reversed(list(zip(spans, before, after))):
+            text = text[:start] + _edit_jsonc(text[start:end], old, new) + text[end:]
+        return text
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return json.dumps(after, indent=2, ensure_ascii=False)
+    # Remove only owned members; retain every untouched value and comment byte.
+    for key in before.keys() - after.keys():
+        spans, _ = _object_spans(text)
+        start, _, end, comma = spans[key]
+        if comma is not None:
+            text = text[:start] + text[comma + 1:]
+        else:
+            previous = [span[3] for span in spans.values() if span[2] < start and span[3] is not None]
+            if previous:
+                separator = previous[-1]
+                text = text[:separator] + text[separator + 1:start] + text[end:]
+            else:
+                text = text[:start] + text[end:]
+    for key in before.keys() & after.keys():
+        if before[key] == after[key]:
+            continue
+        spans, _ = _object_spans(text)
+        _, start, end, _ = spans[key]
+        text = text[:start] + _edit_jsonc(text[start:end], before[key], after[key]) + text[end:]
+    additions = {key: value for key, value in after.items() if key not in before}
+    if additions:
+        spans, closing = _object_spans(text)
+        if spans:
+            _, _, end, comma = list(spans.values())[-1]
+            if comma is None:
+                text = text[:end] + "," + text[end:]
+                closing += 1
+        encoded = json.dumps(additions, indent=2, ensure_ascii=False)[1:-1].strip("\n")
+        text = text[:closing] + "\n" + encoded + "\n" + text[closing:]
+    return text
+
+
+def _config_text(path: Path, config: dict[str, Any], *, provider_rename: tuple[str, str, str] | None = None) -> str:
+    if not path.exists():
+        return json.dumps(config, indent=2, ensure_ascii=False) + "\n"
+    original = path.read_text(encoding="utf-8")
+    if provider_rename:
+        map_key, old_id, new_id = provider_rename
+        spans, _ = _object_spans(original)
+        if map_key in spans:
+            _, start, end, _ = spans[map_key]
+            provider_text = original[start:end]
+            members, _ = _object_spans(provider_text)
+            if old_id in members:
+                key_start = members[old_id][0]
+                _, key_end = json.JSONDecoder().raw_decode(_strip_jsonc(provider_text), key_start)
+                provider_text = provider_text[:key_start] + json.dumps(new_id) + provider_text[key_end:]
+                original = original[:start] + provider_text + original[end:]
+    result = _edit_jsonc(original, json.loads(_strip_jsonc(original)), config)
+    if json.loads(_strip_jsonc(result)) != config:
+        raise ConfigurationError("JSONC update did not preserve configuration; no files written")
+    return result
 
 
 def _validated_url(value: str, label: str) -> str:
@@ -257,7 +425,8 @@ def _add_chat_model(args, root, env_path, config_path, env_text, current, config
         raise ConfigurationError("--add-chat-model changes only model settings; use ai-configure for provider settings")
     validate_provider_config(config)
     provider_id = args.provider_id or current.get("AWOKI_OPENCODE_PROVIDER_ID", "")
-    provider = config.get("provider", {}).get(provider_id)
+    providers, _ = _provider_map(config, provider_id)
+    provider = providers.get(provider_id)
     if not isinstance(provider, dict):
         raise ConfigurationError("configure this provider before adding a model")
     interactive = not args.non_interactive and sys.stdin.isatty() and sys.stdout.isatty()
@@ -294,7 +463,7 @@ def _add_chat_model(args, root, env_path, config_path, env_text, current, config
     if not args.dry_run:
         _apply_configuration([
             (env_path, _update_env_text(env_text, updates)),
-            (config_path, json.dumps(config, indent=2, ensure_ascii=False) + "\n"),
+            (config_path, _config_text(config_path, config)),
         ], root=root, reload=args.reload)
     return 0
 
@@ -378,10 +547,12 @@ def _configure(args: argparse.Namespace, root: Path, env_path: Path, config_path
         )):
             raise ConfigurationError("--key-only cannot change provider or model settings")
         validate_provider_config(existing_config)
-        provider = existing_config.get("provider", {}).get(existing_provider_id, {})
+        providers, native = _provider_map(existing_config, existing_provider_id)
+        provider = providers.get(existing_provider_id, {})
         mode, header = provider_auth_settings(current)
         expected = ("Bearer " if mode == "bearer" else "") + "{env:AWOKI_EMBEDDING_API_KEY}"
-        headers = {name.lower(): value for name, value in provider.get("options", {}).get("headers", {}).items()}
+        saved_headers = provider.get("headers", {}) if native else provider.get("options", {}).get("headers", {})
+        headers = {name.lower(): value for name, value in saved_headers.items()}
         if not provider or headers.get(header.lower()) != expected:
             raise ConfigurationError("configure a managed shared-key provider with make ai-configure first")
         if current.get("AWOKI_RERANK_API_KEY") or current.get("AWOKI_RERANK_API_KEY_ENV", "AWOKI_EMBEDDING_API_KEY") != "AWOKI_EMBEDDING_API_KEY":
@@ -607,31 +778,50 @@ def _configure(args: argparse.Namespace, root: Path, env_path: Path, config_path
         "AWOKI_OPENCODE_OUTPUT": str(output_int),
     }
 
-    providers = existing_config.setdefault("provider", {})
-    if not isinstance(providers, dict):
-        raise ConfigurationError("OpenCode provider configuration must be an object")
+    providers, native = _provider_map(existing_config, existing_provider_id or provider_id)
     if existing_provider_id and existing_provider_id != provider_id:
-        if provider_id in providers:
+        if provider_id in existing_config.get("provider", {}) or provider_id in existing_config.get("providers", {}):
             raise ConfigurationError("provider ID already exists; refusing to overwrite it")
+        policy_owners = [existing_config]
+        if isinstance(existing_config.get("experimental"), dict):
+            policy_owners.append(existing_config["experimental"])
+        for policy_owner in policy_owners:
+            for policy in policy_owner.get("policies", []):
+                if isinstance(policy, dict) and policy.get("action") == "provider.use":
+                    policy["resource"] = _renamed_availability_resource(policy.get("resource"), existing_provider_id, provider_id)
+        for field in ("enabled_providers", "disabled_providers"):
+            if field in existing_config:
+                existing_config[field] = [_renamed_availability_resource(value, existing_provider_id, provider_id) for value in existing_config[field]]
         providers[provider_id] = providers.pop(existing_provider_id, {})
-        agents = existing_config.get("agent", {})
-        if not isinstance(agents, dict):
-            raise ConfigurationError("OpenCode agent configuration must be an object")
-        for owner in [existing_config, *agents.values()]:
+        owners = [existing_config]
+        for field in ("agent", "agents", "mode", "command", "commands"):
+            entries = existing_config.get(field, {})
+            if not isinstance(entries, dict):
+                raise ConfigurationError(f"OpenCode {field} configuration must be an object")
+            owners.extend(entries.values())
+        experimental = existing_config.get("experimental", {})
+        if isinstance(experimental, dict):
+            # These are the other schema-defined ConfigModel.Selection owners;
+            # boolean media switches are deliberately not treated as objects.
+            owners.extend(experimental.get(field) for field in ("image_generate", "video_generate"))
+        for owner in owners:
             if isinstance(owner, dict):
                 for field in ("model", "small_model"):
                     value = owner.get(field)
                     if isinstance(value, str) and value.startswith(existing_provider_id + "/"):
                         owner[field] = provider_id + value[len(existing_provider_id):]
+                    elif isinstance(value, dict) and value.get("providerID") == existing_provider_id:
+                        value["providerID"] = provider_id
     existing_provider = providers.get(provider_id, {})
     if not isinstance(existing_provider, dict):
         raise ConfigurationError(f"OpenCode provider {provider_id!r} must be an object")
     provider_config = dict(existing_provider)
-    options = provider_config.get("options", {})
+    options_key = "settings" if native else "options"
+    options = provider_config.get(options_key, {})
     if not isinstance(options, dict):
         raise ConfigurationError(f"OpenCode provider {provider_id!r} options must be an object")
     options = dict(options)
-    headers = options.get("headers", {})
+    headers = provider_config.get("headers", {}) if native else options.get("headers", {})
     if not isinstance(headers, dict):
         raise ConfigurationError(f"OpenCode provider {provider_id!r} headers must be an object")
     headers = dict(headers)
@@ -643,12 +833,13 @@ def _configure(args: argparse.Namespace, root: Path, env_path: Path, config_path
     else:
         headers[auth_header] = "{env:AWOKI_EMBEDDING_API_KEY}"
     headers["User-Agent"] = "awoki-runtime"
-    options.update({
-        "baseURL": base_url,
-        "headers": headers,
-        "timeout": 600000,
-        "chunkTimeout": 60000,
-    })
+    options["baseURL"] = base_url
+    if native:
+        provider_config["headers"] = headers
+    else:
+        options["headers"] = headers
+    options.setdefault("timeout", 600000)
+    options.setdefault("chunkTimeout", 60000)
     if auth_mode == "bearer":
         options["apiKey"] = "{env:AWOKI_EMBEDDING_API_KEY}"
     else:
@@ -669,16 +860,18 @@ def _configure(args: argparse.Namespace, root: Path, env_path: Path, config_path
     limits.update({"context": context_int, "output": output_int})
     model_config.update({"name": (model_name or chat_model).strip(), "limit": limits})
     models[model_id] = model_config
+    provider_config.setdefault("package" if native else "npm",
+                               "aisdk:@ai-sdk/openai-compatible" if native else "@ai-sdk/openai-compatible")
     provider_config.update({
-        "npm": "@ai-sdk/openai-compatible",
         "name": provider_name,
-        "options": options,
+        options_key: options,
         "models": models,
     })
     providers[provider_id] = provider_config
-    config_text = json.dumps(existing_config, indent=2, ensure_ascii=False) + "\n"
+    rename = ("providers" if native else "provider", existing_provider_id, provider_id) if existing_provider_id and existing_provider_id != provider_id else None
+    config_text = _config_text(config_path, existing_config, provider_rename=rename)
     # Validate both generated documents before either replaces user state.
-    validate_provider_config(json.loads(config_text))
+    validate_provider_config(json.loads(_strip_jsonc(config_text)))
     env_output = _update_env_text(env_text, updates)
 
     _preview(current, updates)

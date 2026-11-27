@@ -74,19 +74,28 @@ def _state_lock(path: Path) -> Iterator[None]:
 
 
 def _safe_relative_path(root: Path, value: str) -> str:
-    raw = (value or "").strip()
-    if not raw:
+    """Preserve supported identities; never repair a different file name.
+
+    Canonical checkpoint source references strip outer whitespace and cap paths
+    at 1,000 characters. Reject identities that schema cannot represent exactly
+    rather than persisting a path that will change at the next checkpoint.
+    """
+    raw = value or ""
+    if not raw or raw != raw.strip() or re.search(r"[\\\\:\x00-\x1f\x7f]", raw):
         return ""
-    candidate = Path(raw)
-    try:
-        if candidate.is_absolute():
-            candidate = candidate.resolve().relative_to(root.resolve())
-    except (OSError, ValueError):
+    # Validate before pathlib can collapse empty/dot segments. Keep legacy
+    # absolute-in-installation paths, but do not resolve symlink/traversal names.
+    parts = raw.split("/")
+    if any(part in {"", ".", ".."} for part in (parts[1:] if raw.startswith("/") else parts)):
         return ""
-    normalized = candidate.as_posix().lstrip("./")
-    if normalized.startswith("../") or normalized == "..":
+    if raw.startswith("/"):
+        try:
+            raw = Path(raw).relative_to(root.resolve()).as_posix()
+        except (OSError, ValueError):
+            return ""
+    if not raw or raw == "." or raw != raw.strip() or len(raw) > 1_000:
         return ""
-    return normalized[:1_000]
+    return raw
 
 
 def _ignored_path(relative_path: str) -> bool:
@@ -150,6 +159,8 @@ def record_activity(
     if not session_id.strip():
         return {"status": "ignored", "reason": "missing_session_id"}
     relative_path = _safe_relative_path(root, path)
+    if path and not relative_path:
+        return {"status": "ignored", "reason": "unsupported_path_identity"}
     if path and _ignored_path(relative_path):
         return {"status": "ignored", "reason": "ignored_path", "path": relative_path}
 

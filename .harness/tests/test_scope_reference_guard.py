@@ -70,8 +70,17 @@ class ScopeReferenceGuardTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         for name in ("opencode.jsonc", "opencode.container.jsonc"):
             config = json.loads(_strip_jsonc((root / name).read_text()))
-            self.assertEqual(config["permission"]["awoki_cross_project_code_search"], "ask")
-            self.assertNotIn("awoki_codebase_search", config["permission"])
+            self.assertNotIn("permission", config)
+            rules = config["permissions"]
+            self.assertCountEqual(rules, [
+                {"action": action, "resource": "*", "effect": effect}
+                for action, effect in (
+                    ("awoki_cross_project_code_search", "ask"),
+                    ("external_directory", "ask"), ("edit", "ask"), ("shell", "ask"),
+                    ("todowrite", "allow"), ("skill", "allow"),
+                )
+            ])
+            self.assertFalse(any(rule["action"] == "awoki_codebase_search" for rule in rules))
         command = (root / ".opencode/commands/code-across.md").read_text()
         self.assertIn("1–8 exact project IDs and native user approval", command)
         self.assertIn("`all_indexed=true` is\nrejected", command)

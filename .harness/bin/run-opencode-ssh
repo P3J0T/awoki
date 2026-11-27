@@ -68,8 +68,8 @@ if [[ "$WEB_PORT" == "$SSH_PORT" ]]; then
   echo "[awoki] AWOKI_OPENCODE_WEB_PORT must differ from AWOKI_OPENCODE_SSH_PORT" >&2
   exit 2
 fi
-if [[ ! "$WEB_USERNAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
-  echo "[awoki] invalid AWOKI_OPENCODE_WEB_USERNAME: use letters, digits, dot, underscore, or dash" >&2
+if [[ "$WEB_USERNAME" != opencode ]]; then
+  echo "[awoki] OpenCode V2 requires AWOKI_OPENCODE_WEB_USERNAME=opencode; update .env and recreate the runtime" >&2
   exit 2
 fi
 

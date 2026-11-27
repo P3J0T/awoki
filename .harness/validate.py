@@ -31,6 +31,13 @@ def validate_jsonl(path: Path) -> None:
 
 
 def validate_compose_shape(path: Path, expected_services: list[str] | None = None) -> None:
+    text = path.read_text(encoding="utf-8")
+    # Enforce secret exclusion even in the minimal source-check environment
+    # without optional PyYAML. Parsed shape checks below remain independent.
+    assert not re.search(
+        r'''(?m)^\s*(?:-\s*)?["']?(?:AWOKI_OPENCODE_WEB_PASSWORD|OPENCODE_SERVER_PASSWORD|OPENCODE_PASSWORD)["']?\s*[:=]''',
+        text,
+    ), "OpenCode Web password must not be stored in Compose service environment"
     try:
         import yaml
     except Exception:
@@ -102,7 +109,7 @@ def validate_compose_shape(path: Path, expected_services: list[str] | None = Non
         assert labels.get("io.awoki.runtime_instance_id") == "${AWOKI_RUNTIME_INSTANCE_ID:-uninitialized}", (
             "OpenCode SSH container must carry the checkout runtime-instance identity"
         )
-        assert "AWOKI_OPENCODE_WEB_PASSWORD" not in env and "OPENCODE_SERVER_PASSWORD" not in env, "OpenCode Web password must not be stored in Compose service environment"
+        assert not {"AWOKI_OPENCODE_WEB_PASSWORD", "OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD"}.intersection(env), "OpenCode Web password must not be stored in Compose service environment"
         assert not any(
             isinstance(v, dict) and v.get("source") == "./.ssh-container/authorized_keys"
             for v in volumes
@@ -257,15 +264,44 @@ def validate_repository_privacy_contract() -> None:
     assert "git archive" in makefile, "release archives must be built from tracked Git content only"
 
 
+def validate_native_opencode_adapter() -> None:
+    """Check actual V2 wiring; SDK/native tests remain separate runtime gates."""
+    plugin_dir = ROOT / ".opencode" / "plugins" / "awoki-continuity"
+    entry = (plugin_dir / "index.ts").read_text(encoding="utf-8")
+    for marker in (
+        'import { Plugin } from "@opencode/plugin"',
+        "export default Plugin.define", 'id: "awoki.continuity"',
+        'ctx.tool.hook("execute.before"', 'ctx.tool.hook("execute.after"',
+        'ctx.session.hook("context"', 'ctx.session.hook("compaction"',
+        'ctx.event.subscribe({signal: controller.signal})',
+        'event.data.item.type === "user"', 'event.status !== "completed"',
+        'terminalAttribution: "unavailable"',
+        'namespace === "awoki" && effective === event.tool',
+        'ctx.session.synthetic', 'delivery: "queue", resume: true',
+        'session.compaction.ended', 'event.data.reason === "auto"',
+        'controller.abort()', 'recovery.dispose()', 'turns.dispose()', 'engine.dispose()',
+    ):
+        assert marker in entry, f"native V2 adapter missing contract: {marker}"
+    for forbidden in ("experimental.session.compacting", '"tool.execute.before"', '"tool.execute.after"'):
+        assert forbidden not in entry, f"native V2 adapter must not register legacy hooks: {forbidden}"
+    for source in plugin_dir.glob("*.ts"):
+        text = source.read_text(encoding="utf-8")
+        for forbidden in ("experimental.chat.system.transform", "output.system.push", "setInterval"):
+            assert forbidden not in text, f"native V2 adapter violates bounded/no-system-injection policy: {forbidden}"
+
+
 def validate_continuity_contract() -> None:
     spec = ROOT / "docs" / "CONTINUITY.md"
     reliability_spec = ROOT / "docs" / "RELIABILITY.md"
-    plugin = ROOT / ".opencode" / "plugins" / "awoki-continuity.ts"
+    plugin_dir = ROOT / ".opencode" / "plugins" / "awoki-continuity"
+    plugin = plugin_dir / "index.ts"
+    engine = plugin_dir / "engine.ts"
     skill = ROOT / ".opencode" / "skills" / "project-continuity" / "SKILL.md"
     reliability_skill = ROOT / ".opencode" / "skills" / "reliability-verification" / "SKILL.md"
     repository_readiness_skill = ROOT / ".opencode" / "skills" / "repository-readiness" / "SKILL.md"
     for path in (
-        spec, reliability_spec, plugin, skill, reliability_skill, repository_readiness_skill,
+        spec, reliability_spec, plugin, engine, plugin_dir / "recovery.ts", plugin_dir / "turns.ts",
+        skill, reliability_skill, repository_readiness_skill,
         ROOT / ".harness" / "continuity.py",
         ROOT / ".harness" / "continuations.py",
         ROOT / ".harness" / "safety.py",
@@ -281,9 +317,13 @@ def validate_continuity_contract() -> None:
         ROOT / ".harness" / "validate_opencode_plugin.py",
     ):
         assert path.exists(), f"missing continuity component: {path.relative_to(ROOT)}"
-    plugin_text = plugin.read_text(encoding="utf-8")
-    for hook in ("tool.execute.before", "tool.execute.after", "experimental.session.compacting", "todo.updated", "message.updated", "message.part.updated", "session.compacted", "session.idle", "session.deleted"):
-        assert hook in plugin_text, f"continuity plugin missing hook {hook}"
+    validate_native_opencode_adapter()
+    # These are normalized engine invariants, NOT native V2 hook/API proof.
+    # The real entrypoint is checked separately; the legacy test adapter is not
+    # loaded by either source gate.
+    plugin_text = engine.read_text(encoding="utf-8")
+    for hook in ("beforeTool", "afterTool", "compacting", "todo.updated", "message.updated", "message.part.updated", "session.compacted", "session.idle", "session.deleted"):
+        assert hook in plugin_text, f"continuity engine missing normalized behavior {hook}"
     assert "output.args.session_id" in plugin_text, "continuity plugin must inject OpenCode sessionID into Awoki MCP args"
     assert "--session-id" in plugin_text, "continuity plugin must forward session identity to the sanitized bridge"
     assert "output.context.push" in plugin_text, "continuity plugin must preserve generated context across compaction"
@@ -500,13 +540,31 @@ def validate_continuity_contract() -> None:
         assert cfg.get("instructions") == [".harness/AGENT_CORE.md"], f"{cfg_name} must load shared core; dense procedures are on demand"
         assert len(agents_text) + len(core_text) <= 14_000, "always-loaded instructions must remain bounded"
         assert "docs/RELIABILITY.md" in agents_text and "docs/AGENT_REFERENCE.md" in agents_text, "compact instructions must route to complete procedures"
-        assert cfg.get("permission", {}).get("skill", {}).get("*") == "allow", f"{cfg_name} must allow project skills"
-        assert cfg.get("permission", {}).get("awoki_cross_project_code_search") == "ask", f"{cfg_name} must request native approval before cross-project retrieval"
+        assert cfg.get("experimental", {}).get("todo") is True, f"{cfg_name} must enable native V2 TODO"
+        assert cfg.get("compaction") == {"auto": True, "keep": {"tokens": 15000}, "buffer": 10000}, f"{cfg_name} must preserve native V2 compaction policy"
+        rules = cfg.get("permissions", [])
+        expected_rules = [
+            {"action": action, "resource": "*", "effect": effect}
+            for action, effect in (
+                ("awoki_cross_project_code_search", "ask"),
+                ("external_directory", "ask"),
+                ("edit", "ask"),
+                ("shell", "ask"),
+                ("todowrite", "allow"),
+                ("skill", "allow"),
+            )
+        ]
+        # These are tracked defaults, not the operator's separate user config.
+        # Membership alone would let a later wildcard silently override approval.
+        assert isinstance(rules, list) and len(rules) == len(expected_rules) and all(
+            rule in rules for rule in expected_rules
+        ), f"{cfg_name} must preserve the explicit V2 permission policy"
     runtime_snapshot = (ROOT / ".harness" / "bin" / "awoki-runtime-snapshot").read_text(encoding="utf-8")
     assert "AWOKI_OPENCODE_WEB_ENABLED" in runtime_snapshot and "AWOKI_OPENCODE_WEB_PORT" in runtime_snapshot, "runtime snapshot must carry non-secret Web routing config"
-    assert "AWOKI_OPENCODE_WEB_PASSWORD" not in runtime_snapshot and "OPENCODE_SERVER_PASSWORD" not in runtime_snapshot, "runtime snapshot must never persist the Web password"
+    assert all(name not in runtime_snapshot for name in ("AWOKI_OPENCODE_WEB_PASSWORD", "OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD")), "runtime snapshot must never persist the Web password"
     web_client = (ROOT / ".harness" / "bin" / "awoki-opencode").read_text(encoding="utf-8")
-    assert "opencode attach" in web_client, "Awoki TUI wrapper must attach to the shared OpenCode Web backend"
+    assert 'opencode --server "http://127.0.0.1:${AWOKI_OPENCODE_WEB_PORT:-4096}"' in web_client, "Awoki TUI wrapper must connect to the shared OpenCode V2 server"
+    assert 'export OPENCODE_PASSWORD="$(cat "$password_file")"' in web_client, "Awoki TUI wrapper must load the private runtime secret through the V2 auth environment"
     assert '--password' not in web_client and '-p ' not in web_client, "Awoki TUI wrapper must not put the Web password in process arguments"
 
     manifest = json.loads((ROOT / ".harness" / "manifest.json").read_text(encoding="utf-8"))

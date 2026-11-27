@@ -1,5 +1,10 @@
 # Awoki
 
+> **OpenCode 2 migration is not yet release-qualified.** This working tree targets
+> 2.4.1; current limitations and required acceptance checks are in
+> [the port qualification document](docs/OPENCODE_2_PORT.md). Do not treat passing
+> unit tests as approval to upgrade an existing appliance.
+
 Awoki is a Docker-first companion to OpenCode for long-running software and security investigations. It keeps project memory, repository retrieval and evidence tied to their source instead of treating chat history as truth.
 
 OpenCode and Awoki MCP run together; Qdrant stores rebuildable semantic vectors. Structural/FTS review works without remote embeddings. Reranking and Burp integration are optional.

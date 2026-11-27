@@ -1,49 +1,83 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env python3
+"""Fail closed on a changed CLI/package tuple or missing V2 server surfaces."""
+from __future__ import annotations
 
-manifest="${AWOKI_OPENCODE_RUNTIME_MANIFEST:-/usr/local/share/awoki/opencode-runtime.json}"
-root="${AWOKI_ROOT:-/awoki}"
-materialize=0
-[[ "${1:-}" == "--materialize" ]] && materialize=1
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
 
-[[ -r "$manifest" ]] || { echo "[awoki] OpenCode runtime manifest missing: $manifest" >&2; exit 2; }
-command -v opencode >/dev/null 2>&1 || { echo "[awoki] opencode CLI missing" >&2; exit 2; }
-command -v jq >/dev/null 2>&1 || { echo "[awoki] jq required for OpenCode compatibility check" >&2; exit 2; }
 
-cli="$(opencode --version)"
-plugin_pkg="$root/.opencode/node_modules/@opencode-ai/plugin/package.json"
-sdk_pkg="$root/.opencode/node_modules/@opencode-ai/sdk/package.json"
-[[ -r "$plugin_pkg" ]] || { echo "[awoki] @opencode-ai/plugin is not materialized" >&2; exit 2; }
-[[ -r "$sdk_pkg" ]] || { echo "[awoki] @opencode-ai/sdk is not materialized" >&2; exit 2; }
-plugin="$(jq -r '.version' "$plugin_pkg")"
-sdk="$(jq -r '.version' "$sdk_pkg")"
-recorded="$(jq -r '.resolved_cli // empty' "$manifest")"
-mode="$(jq -r '.install_mode // empty' "$manifest")"
-requested="$(jq -r '.requested_safe_version // empty' "$manifest")"
-channel_state="$(jq -r '.channel_state // empty' "$manifest")"
+def fail(message: str) -> None:
+    raise ValueError(message)
 
-[[ "$mode" == latest || "$mode" == safe ]] || { echo "[awoki] invalid OpenCode image install mode: $mode" >&2; exit 2; }
-[[ -n "$recorded" && "$cli" == "$recorded" ]] || { echo "[awoki] OpenCode CLI differs from image manifest: cli=$cli recorded=$recorded" >&2; exit 2; }
-[[ "$plugin" == "$cli" ]] || { echo "[awoki] OpenCode plugin API mismatch: cli=$cli plugin=$plugin" >&2; exit 2; }
-[[ "$sdk" == "$cli" ]] || { echo "[awoki] OpenCode SDK API mismatch: cli=$cli sdk=$sdk" >&2; exit 2; }
-web_help="$(opencode web --help 2>&1)" || { echo "[awoki] resolved OpenCode CLI does not support web mode" >&2; exit 2; }
-attach_help="$(opencode attach --help 2>&1)" || { echo "[awoki] resolved OpenCode CLI does not support attach mode" >&2; exit 2; }
-grep -q -- '--hostname' <<<"$web_help" || { echo "[awoki] OpenCode web --hostname flag missing" >&2; exit 2; }
-grep -q -- '--port' <<<"$web_help" || { echo "[awoki] OpenCode web --port flag missing" >&2; exit 2; }
-grep -q -- '--password' <<<"$attach_help" || { echo "[awoki] OpenCode attach password support missing" >&2; exit 2; }
-grep -q -- '--username' <<<"$attach_help" || { echo "[awoki] OpenCode attach username support missing" >&2; exit 2; }
-if [[ "$mode" == safe ]]; then
-  [[ "$channel_state" == operator_selected_safe ]] || { echo "[awoki] invalid safe OpenCode channel state: $channel_state" >&2; exit 2; }
-  [[ -n "$requested" && "$cli" == "$requested" ]] || { echo "[awoki] safe OpenCode version mismatch: requested=$requested resolved=$cli" >&2; exit 2; }
-else
-  [[ "$channel_state" == latest_untested ]] || { echo "[awoki] invalid latest OpenCode channel state: $channel_state" >&2; exit 2; }
-fi
 
-if (( materialize )); then
-  tmp="$(mktemp)"
-  jq --arg plugin "$plugin" --arg sdk "$sdk" '.resolved_plugin=$plugin | .resolved_sdk=$sdk | .web_supported=true | .attach_supported=true' "$manifest" >"$tmp"
-  install -m 0644 "$tmp" "$manifest"
-  rm -f "$tmp"
-fi
+def main() -> int:
+    if sys.argv[1:] not in ([], ["--materialize"]):
+        fail("usage: opencode-runtime-compat-check [--materialize]")
+    root = Path(os.environ.get("AWOKI_ROOT", "/awoki"))
+    manifest = Path(os.environ.get("AWOKI_OPENCODE_RUNTIME_MANIFEST", "/usr/local/share/awoki/opencode-runtime.json"))
+    packages = Path(os.environ.get("AWOKI_OPENCODE_PACKAGE_ROOT", str(root / ".opencode")))
+    receipt = json.loads(manifest.read_text(encoding="utf-8"))
+    cli = subprocess.check_output([sys.executable, str(root / ".harness/bin/opencode-version")], text=True, timeout=20).strip()
+    plugin = json.loads((packages / "node_modules/@opencode/plugin/package.json").read_text())["version"]
+    sdk = json.loads((packages / "node_modules/@opencode/client/package.json").read_text())["version"]
+    mode = receipt.get("install_mode")
+    channel_state = receipt.get("channel_state")
+    if mode not in ("latest", "safe"):
+        fail("invalid OpenCode image install mode")
+    if cli != receipt.get("resolved_cli"):
+        fail("OpenCode CLI differs from image manifest")
+    if plugin != cli or sdk != cli:
+        fail("OpenCode @opencode/plugin / @opencode/client API mismatch with resolved_cli")
+    if mode == "safe":
+        if cli != receipt.get("requested_safe_version"):
+            fail("safe OpenCode version mismatch")
+        if channel_state != "operator_selected_safe":
+            fail("invalid safe OpenCode channel state")
+    elif channel_state != "latest_untested":
+        fail("invalid latest OpenCode channel state")
 
-printf 'awoki_opencode_compat=ok mode=%s channel_state=%s cli=%s plugin=%s sdk=%s web=ok attach=ok\n' "$mode" "$channel_state" "$cli" "$plugin" "$sdk"
+    serve_help = subprocess.check_output(["opencode", "serve", "--help"], stderr=subprocess.STDOUT, text=True, timeout=15)
+    root_help = subprocess.check_output(["opencode", "--help"], stderr=subprocess.STDOUT, text=True, timeout=15)
+    # Unknown legacy web/attach --help exits 0 with root help in V2. Require
+    # dedicated serve usage, not a command name somewhere in the command list.
+    if not re.search(r"(?m)^\s*opencode serve \[flags\]\s*$", serve_help):
+        fail("OpenCode dedicated serve usage missing")
+    for flag in ("--hostname", "--port"):
+        if not re.search(rf"(?m)^\s*{flag}\s", serve_help):
+            fail(f"OpenCode serve {flag} flag missing")
+    for flag in ("--server", "--standalone"):
+        if not re.search(rf"(?m)^\s*{flag}(?:\s|$)", root_help):
+            fail(f"OpenCode client {flag} flag missing")
+
+    if sys.argv[1:]:
+        receipt.update(resolved_plugin=plugin, resolved_sdk=sdk, serve_supported=True, server_supported=True)
+        receipt.pop("web_supported", None)
+        receipt.pop("attach_supported", None)
+        fd, temporary = tempfile.mkstemp(prefix=".opencode-runtime-", dir=manifest.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(receipt, handle, sort_keys=True)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(temporary, 0o644)
+            os.replace(temporary, manifest)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+    elif (receipt.get("resolved_plugin"), receipt.get("resolved_sdk"), receipt.get("serve_supported"), receipt.get("server_supported")) != (plugin, sdk, True, True):
+        fail("OpenCode image compatibility receipt missing or changed; rebuild the image")
+    print(f"awoki_opencode_compat=ok mode={mode} channel_state={channel_state} cli={cli} plugin={plugin} sdk={sdk} serve=ok server=ok")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        print(f"[awoki] OpenCode runtime compatibility check failed: {exc}", file=sys.stderr)
+        raise SystemExit(2)

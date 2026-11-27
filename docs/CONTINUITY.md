@@ -368,19 +368,33 @@ They are not written after every prompt.
 
 ## OpenCode session integration
 
-OpenCode loads `.opencode/plugins/awoki-continuity.ts` automatically. The plugin:
+The OpenCode 2 entrypoint is the directory plugin
+`.opencode/plugins/awoki-continuity/` (`index.ts`, stable ID `awoki.continuity`).
+Do not keep the deleted standalone `.ts` entrypoint alongside it: that can register
+two plugins. The current qualification target and unproven contracts are recorded
+in `OPENCODE_2_PORT.md` and the plugin's `CONTRACT.md`; source structure and legacy
+engine tests do not establish full V2 behavior. The adapter:
 
 - injects the actual OpenCode `sessionID` into session-aware Awoki MCP tools
-- observes sanitized event metadata, tool names, relative file paths, and the bounded native OpenCode TODO projection
+- observes sanitized session/tool metadata and the bounded successful native `todowrite` result; V2 file-event session linkage is not yet qualified
 - forwards TODO projection payloads over stdin rather than command-line arguments
 - never forwards tool arguments/results, ordinary conversation message text, source output, or reasoning
-- marks an older TODO snapshot for review when a newer user message arrives, using message identity/role only
+- marks older TODO state for review after a durable `session.inbox.enqueued` user admission; rendered user roles alone do not identify humans
 - debounces observable project activity before creating a reflection
 - refreshes continuity at session idle, compaction, and deletion boundaries
 - injects bounded project continuity, active session work/TODO state, current-session human references, active acceptance-run state, and reliability invariants into compaction context
 - fails open so plugin errors do not break OpenCode
 
-Hosts that omit durable message-update events are also supported through the
+### Historical V1 fallback contracts
+
+The following exact-message fallback and autocontinue witness contracts are retained
+in the normalized engine and its test-only V1 adapter. They are **not a claim of V2
+parity**: the inspected public V2 assistant/step schema omits the exact parent
+identity, so the V2 adapter retains unknown human completion instead of guessing
+the newest human. The V2 recovery path uses supported context/compaction hooks
+and bounded startup recovery, not these removed host hooks.
+
+Historically, hosts omitting durable message-update events were supported through the
 actual user-message hook and observed assistant message IDs. At idle, when normal
 event metadata is incomplete, the plugin can read that exact message through the
 native SDK; it never lists the conversation. Session and parent identities must
@@ -413,6 +427,8 @@ complete the human turn. Missing hooks, timestamps, identity checks, or overflow
 replay without the autocontinue hook leave attribution unconfirmed. These are
 structural lifecycle checks, not evidence that the answer is correct; no private
 message text or inferred compaction trigger is persisted.
+
+### Shared canonical session storage
 
 Per-session state lives under:
 

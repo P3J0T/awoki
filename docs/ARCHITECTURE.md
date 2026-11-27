@@ -12,7 +12,7 @@
 - `.harness/project_workspace.py`: project/session state and generated views.
 - `.harness/rag_backend.py`: SQLite FTS, remote embedding adapter, Qdrant, and optional remote reranking.
 - `.harness/code_search/engine.py`: repository retrieval orchestration, reciprocal-rank fusion, bounded structural promotion, concrete-symbol refinement, rank-based reranker integration, authority, diversity, and evidence-oriented result metadata.
-- `.opencode/plugins/awoki-continuity.ts`: session identity, observable activity checkpoints, and bounded compaction context injection; it intentionally does not append system messages.
+- `.opencode/plugins/awoki-continuity/`: session identity, observable activity checkpoints, and bounded compaction context injection; it intentionally does not append system messages.
 - `.opencode/skills/`: on-demand workflows.
 - `.opencode/commands/`: minimal natural-language front doors plus precision/safety commands; see `docs/COMMANDS.md`.
 

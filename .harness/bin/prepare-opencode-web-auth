@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "${AWOKI_OPENCODE_WEB_USERNAME:-opencode}" != opencode ]]; then
+  echo "[awoki] OpenCode V2 requires AWOKI_OPENCODE_WEB_USERNAME=opencode; update .env and recreate the runtime" >&2
+  exit 2
+fi
+
 ROOT="${AWOKI_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 STATE="${AWOKI_OPENCODE_STATE_DIR:-$ROOT/.opencode-state}"
 AUTH_DIR="$STATE/web-auth"

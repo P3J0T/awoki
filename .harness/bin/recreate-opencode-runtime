@@ -45,6 +45,10 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
+if [[ "$OPENCODE_INSTALL_MODE" == safe ]]; then
+  python3 "$ROOT/.harness/bin/opencode-version" --validate-safe "$OPENCODE_SAFE_VERSION" >/dev/null
+fi
+
 if [[ ! -x .harness/bin/awoki-dev-preflight ]]; then
   echo "[awoki] run this from the writable Awoki source checkout" >&2
   exit 2

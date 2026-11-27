@@ -1,5 +1,6 @@
 """Execute the actual continuity plugin hooks with deterministic exact-message APIs."""
 from pathlib import Path
+import os
 import shutil
 import subprocess
 import tempfile
@@ -65,7 +66,7 @@ const client = {
     try { return await lookup(request); } finally { active--; }
   }},
 };
-const hooks = await AwokiContinuity({directory: "/owned/project", client});
+let hooks = await AwokiContinuity({directory: "/owned/project", client});
 const sid = "session-current";
 const emit = (type, properties) => hooks.event({event: {type, properties}});
 const user = async (id = "u1", target = sid) => hooks["chat.message"](
@@ -750,6 +751,9 @@ if (scenario.startsWith("exact_lookup_timeout_")) {
   assert.equal(arg(terminals()[0], "--compaction-continuation-of"), "u1");
 } else if (scenario === "compaction_new_user_races") {
   for (const phase of ["summary", "parent", "delete", "event-user"]) {
+    // Independent lifecycle per race; a deleted session cannot be resurrected
+    // by the following case's human. Keep all four exact-read assertions.
+    hooks.dispose(); hooks = await AwokiContinuity({directory: "/owned/project", client});
     await user("original-" + phase); await compacting(); await summaryText();
     let release;
     if (phase === "summary") {
@@ -903,12 +907,13 @@ console.log(JSON.stringify({scenario, exact_reads: calls.length, terminal_receip
 class PluginMessageFallbackTests(unittest.TestCase):
     def run_scenario(self, scenario):
         # tests/ lives inside .harness; project root is its third parent.
-        plugin = Path(__file__).resolve().parents[2] / ".opencode/plugins/awoki-continuity.ts"
+        plugin = Path(__file__).resolve().parent / "fixtures/legacy_continuity_adapter.ts"
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory) / "exercise-message-hooks.mjs"
             script.write_text(SCRIPT)
             result = subprocess.run([shutil.which("node"), "--experimental-strip-types", str(script), str(plugin), scenario],
-                env={"PATH": "/opt/homebrew/bin:/usr/bin:/bin"}, cwd=directory,
+                env={"HOME": directory, "TMPDIR": os.environ.get("TMPDIR", directory), "LANG": "C.UTF-8",
+                     "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")}, cwd=directory,
                 capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
 

@@ -11,6 +11,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from jsonc import loads as jsonc_loads
+
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIGURATOR = ROOT / ".harness" / "bin" / "awoki-ai-configure"
@@ -71,7 +73,7 @@ class AIConfigurationTests(unittest.TestCase):
                 "AWOKI_RERANK_API_KEY_ENV=AWOKI_EMBEDDING_API_KEY\n", env_text
             )
 
-            config = json.loads(config_path.read_text(encoding="utf-8"))
+            config = jsonc_loads(config_path.read_text(encoding="utf-8"))
             self.assertEqual(config["theme"], "system")
             provider = config["provider"]["test-provider"]
             self.assertEqual(provider["options"]["baseURL"], "https://api.example.test/v1")
@@ -119,7 +121,7 @@ class AIConfigurationTests(unittest.TestCase):
                 timeout=10,
             )
             self.assertEqual(added.returncode, 0, added.stderr)
-            config = json.loads(config_path.read_text(encoding="utf-8"))
+            config = jsonc_loads(config_path.read_text(encoding="utf-8"))
             models = config["provider"]["test-provider"]["models"]
             self.assertEqual(set(models), {"chat-model", "chat-model-2"})
             self.assertEqual(models["chat-model"]["limit"]["context"], 210000)
@@ -166,7 +168,7 @@ class AIConfigurationTests(unittest.TestCase):
             self.assertIn(
                 "AWOKI_RERANK_API_KEY_ENV=AWOKI_EMBEDDING_API_KEY\n", env_text
             )
-            config = json.loads(config_path.read_text(encoding="utf-8"))
+            config = jsonc_loads(config_path.read_text(encoding="utf-8"))
             self.assertEqual(
                 set(config["provider"]["test-provider"]["models"]),
                 {"chat-model", "chat-model-2"},
@@ -188,7 +190,9 @@ class AIConfigurationTests(unittest.TestCase):
             web_start,
         )
         self.assertIn('unset "$name"', web_start)
-        self.assertIn('exec opencode web', web_start)
+        self.assertIn('exec opencode serve', web_start)
+        self.assertNotIn('exec opencode web', web_start)
+        self.assertNotIn('exec opencode service', web_start)
 
     def test_custom_header_auth_applies_to_all_three_custom_provider_paths(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

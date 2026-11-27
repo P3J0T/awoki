@@ -446,7 +446,7 @@ configure_env_interactive() {
     [[ "$value" =~ ^[0-9]+$ ]] && (( value >= 1 && value <= 65535 )) || { echo "[awoki] invalid Web port" >&2; exit 2; }
     env_set AWOKI_OPENCODE_WEB_PORT "$value"
     value="$(prompt_value "OpenCode Web username" "$(env_get AWOKI_OPENCODE_WEB_USERNAME opencode)")"
-    [[ "$value" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "[awoki] invalid Web username" >&2; exit 2; }
+    [[ "$value" == opencode ]] || { echo "[awoki] OpenCode V2 requires AWOKI_OPENCODE_WEB_USERNAME=opencode; choose opencode and recreate the runtime" >&2; exit 2; }
     env_set AWOKI_OPENCODE_WEB_USERNAME "$value"
     if prompt_yes_no "Generate/preserve a random Web password instead of storing one in .env?" yes; then
       env_set AWOKI_OPENCODE_WEB_PASSWORD ""
@@ -904,14 +904,43 @@ EOF_CONFLICT
   done
 }
 
+configure_opencode_mcp() {
+  # V2 mcp add is parameterized, not a native interactive wizard. Keep the
+  # installer prompts and write only the persisted per-user global config.
+  local name transport target argument
+  local mcp_args=()
+  name="$(prompt_value "MCP server name" "")"
+  [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "[awoki] invalid MCP server name" >&2; return 2; }
+  transport="$(prompt_value "MCP transport (local/remote)" local)"
+  case "$transport" in
+    remote)
+      target="$(prompt_value "Remote MCP URL" "")"
+      [[ "$target" == http://* || "$target" == https://* ]] || { echo "[awoki] MCP URL must use http or https" >&2; return 2; }
+      mcp_args=("$name" --global --url "$target")
+      ;;
+    local)
+      target="$(prompt_value "Local MCP executable" "")"
+      [[ -n "$target" ]] || { echo "[awoki] MCP executable must not be empty" >&2; return 2; }
+      mcp_args=("$name" --global -- "$target")
+      while prompt_yes_no "Add another local MCP command argument?" no; do
+        argument="$(prompt_value "MCP command argument (no plaintext secrets)" "")"
+        mcp_args+=("$argument")
+      done
+      ;;
+    *) echo "[awoki] MCP transport must be local or remote" >&2; return 2 ;;
+  esac
+  "$COMPOSE_CMD" -f "$COMPOSE_FILE" exec -u op -e HOME=/home/op \
+    awoki-opencode-ssh opencode mcp add "${mcp_args[@]}"
+}
+
 run_opencode_post_setup() {
   local any_change=0
   if prompt_yes_no "Run OpenCode provider credential login wizard now?" no; then
-    "$COMPOSE_CMD" -f "$COMPOSE_FILE" exec -u op -e HOME=/home/op -e OPENCODE_CONFIG_DIR=/awoki/.opencode awoki-opencode-ssh opencode auth login
+    "$COMPOSE_CMD" -f "$COMPOSE_FILE" exec -u op -e HOME=/home/op -e OPENCODE_CONFIG_DIR=/home/op/.config/opencode awoki-opencode-ssh awoki-opencode auth login
     any_change=1
   fi
   if prompt_yes_no "Run OpenCode MCP add wizard now?" no; then
-    "$COMPOSE_CMD" -f "$COMPOSE_FILE" exec -u op -e HOME=/home/op -e OPENCODE_CONFIG_DIR=/awoki/.opencode awoki-opencode-ssh opencode mcp add
+    configure_opencode_mcp
     any_change=1
   fi
   if (( any_change )); then

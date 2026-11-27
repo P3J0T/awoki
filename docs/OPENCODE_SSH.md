@@ -2,6 +2,10 @@
 
 This is the preferred workflow when OpenCode must not run on the host.
 
+**OpenCode 2 port: qualification is still in progress.** The commands below describe
+the migrated implementation, not a deployment approval. Complete the gates in
+[`OPENCODE_2_PORT.md`](OPENCODE_2_PORT.md) before upgrading an existing appliance.
+
 ## Architecture
 
 ```text
@@ -14,14 +18,14 @@ Docker networks
   ├─ awoki-data (internal): qdrant at http://qdrant:6333
   └─ awoki-egress: awoki-opencode-ssh remote endpoint and host access
        one OpenCode Web/server backend
-       SSH TUI via `awoki-opencode` -> `opencode attach`
+       SSH TUI via `awoki-opencode` -> `opencode --server`
        Awoki MCP local child process
        Neovim and tmux
        immutable /awoki source
        explicit writable runtime mounts
 ```
 
-OpenCode runs inside `awoki-opencode-ssh`. With the stock `AWOKI_OPENCODE_WEB_ENABLED=1`, the entrypoint starts one authenticated `opencode web` backend and supervises it alongside `sshd`; `awoki-opencode` attaches the SSH TUI to that same backend so browser/TUI share OpenCode session state. Awoki MCP runs locally inside the same container through `.harness/bin/mcp-auto`; Docker-in-Docker and the Docker socket are not used.
+OpenCode runs inside `awoki-opencode-ssh`. With the stock `AWOKI_OPENCODE_WEB_ENABLED=1`, the entrypoint starts one authenticated `opencode serve` backend and supervises it alongside `sshd`; `awoki-opencode` attaches the SSH TUI to that same backend so browser/TUI share OpenCode session state. Awoki MCP runs locally inside the same container through `.harness/bin/mcp-auto`; Docker-in-Docker and the Docker socket are not used.
 
 ## Install and connect
 
@@ -30,7 +34,7 @@ cp .env.example .env
 ./init-awoki.sh
 make install-opencode-ssh
 make opencode-ssh-client-check  # host keypair + container authorized key + real login
-make opencode-web-password   # explicit secret display; username defaults to opencode
+make opencode-web-password   # explicit secret display; username is fixed to opencode
 # Browser: http://127.0.0.1:${AWOKI_OPENCODE_WEB_PORT:-4096}
 ssh -i "$PWD/.ssh-container/id_ed25519" -o IdentitiesOnly=yes -o UserKnownHostsFile="$PWD/.ssh-container/known_hosts" -o StrictHostKeyChecking=accept-new -p ${AWOKI_OPENCODE_SSH_PORT:-2222} op@127.0.0.1
 cd /awoki
@@ -39,12 +43,12 @@ awoki-opencode
 
 Startup treats SSH client readiness as a hard contract, not a warning. Before `make install-opencode-ssh` / `make opencode-ssh-up` succeeds, Awoki requires the host private/public key pair to exist and match, requires the running container's `/home/op/.ssh/authorized_keys` to match that public key, and performs a real `BatchMode` public-key login. `make opencode-ssh-client-check` repeats that exact gate and is also run by the interactive installer immediately before it can print installation success.
 
-`awoki-opencode` is the supported interactive wrapper. With Web enabled it loads the runtime-only password from `/run/awoki/opencode-web-password` and executes `opencode attach` without putting the password in process arguments. With `AWOKI_OPENCODE_WEB_ENABLED=0` it falls back to standalone `opencode`. Project configuration remains `opencode.jsonc`; project skills and commands are under `.opencode/`.
+`awoki-opencode` is the supported interactive wrapper. With Web enabled it loads the runtime-only password from `/run/awoki/opencode-web-password` and executes `opencode --server` without putting the password in process arguments. With `AWOKI_OPENCODE_WEB_ENABLED=0` it falls back to standalone `opencode --standalone`. Project configuration remains `opencode.jsonc`; project skills and commands are under `.opencode/`.
 
 A replaced checkout at the same macOS pathname is handled explicitly. The ignored `layout_initialized.json` carries a per-checkout `runtime_instance_id`, and both long-lived OpenCode Compose services are labeled with it. Before Qdrant bind probing, the launcher inspects existing service containers. It also classifies the exact Docker owner of the configured SSH/Web ports, because Docker Desktop can leave an orphan publishing a port even when the new `docker compose ps` no longer enumerates that container. Same-checkout stale owners are identified by Compose project/service plus checkout/runtime identity; `/host_mnt/...` is treated as the equivalent macOS path only when it resolves to the current checkout. Safe cleanup removes only the exact stale container IDs with `docker rm -f` and never requests volume deletion, so named volumes and host Qdrant data remain intact. A different-checkout/service owner or a non-Docker listener is never removed automatically; startup fails with the owner details instead.
 
 Fresh image builds resolve OpenCode in **latest / untested** mode by default. The CLI is
-resolved first, then `@opencode-ai/plugin` and `@opencode-ai/sdk` are materialized at the
+resolved first, then `@opencode/plugin` and `@opencode/client` are materialized at the
 same version and verified by the runtime compatibility gate. The running container does
 not auto-update. To build an operator-selected last-known-good stack instead:
 
@@ -101,15 +105,19 @@ named volumes                  -> Neovim data/state
 
 ### Custom provider configuration
 
-Use the host file `.opencode-state/config/opencode.jsonc` for personal provider/model settings. It is bind-mounted as `/home/op/.config/opencode/opencode.jsonc`, ignored by Git, and excluded from the Docker build context. Do not put personal provider secrets into Awoki's tracked root `opencode.jsonc` unless you intentionally want a source-level configuration change.
+Use the host file `.opencode-state/config/opencode.jsonc` for personal provider/model settings. It is bind-mounted as `/home/op/.config/opencode/opencode.jsonc`, ignored by Git, and excluded from the Docker build context. Do not put personal provider secrets into Awoki's tracked root `opencode.jsonc` unless you intentionally want a source-level configuration change. In V2, `OPENCODE_CONFIG_DIR` must point to the persisted user domain `/home/op/.config/opencode`, not the baked `/awoki/.opencode` plugin directory; otherwise native user settings can be hidden.
 
 After editing the user file on an installed runtime, run `make opencode-user-config-check` and `make opencode-config-reload`. A config reload restarts the OpenCode SSH/Web service (so live TUI/Web/tmux processes end) but does not rebuild the image or delete persisted state. For provider credentials supported by OpenCode's auth flow, use `make opencode-auth`.
 
 ### OpenCode Web authentication and file permissions
 
+OpenCode 2 fixes the Basic username to `opencode`. Awoki rejects a saved non-default
+`AWOKI_OPENCODE_WEB_USERNAME` before startup rather than silently changing its
+meaning. No authentication proxy is introduced by this port.
+
 The stock Web path does not use a fixed `awoki` password. `run-opencode-ssh` calls `.harness/bin/prepare-opencode-web-auth`, which secures the host `.opencode-state/` root as `0700`, creates `.opencode-state/web-auth/` as `0700`, and keeps its password file as a single-link regular file with mode `0600`. The password is generated with Python `secrets.token_urlsafe(32)` unless the operator explicitly sets `AWOKI_OPENCODE_WEB_PASSWORD`. Existing generated passwords are preserved across normal starts. Symlinked/non-regular auth paths and hard-linked password files are rejected.
 
-Compose mounts the auth **directory** read-only at `/awoki-web-auth` rather than binding the password as a single host file. At container start, root validates that source and copies only the password into `/run/awoki/opencode-web-password` on tmpfs as `op:op 0600`. The plaintext is then supplied to OpenCode through `OPENCODE_SERVER_PASSWORD` only in the Web/attach process environment because OpenCode's built-in HTTP Basic Auth requires the original password and does not accept a hash. It is deliberately absent from `docker compose config`, the service environment, the runtime snapshot, and process arguments; the Web child reads the tmpfs file itself before exporting the secret into its own environment. Same-`op` processes are not considered isolated from one another; this improves accidental exposure, not hostile same-user isolation.
+Compose mounts the auth **directory** read-only at `/awoki-web-auth` rather than binding the password as a single host file. At container start, root validates that source and copies only the password into `/run/awoki/opencode-web-password` on tmpfs as `op:op 0600`. The plaintext is then supplied to OpenCode through `OPENCODE_PASSWORD` only in the server/client process environment because OpenCode's built-in HTTP Basic Auth requires the original password and does not accept a hash. It is deliberately absent from `docker compose config`, the service environment, the runtime snapshot, and process arguments; the Web child reads the tmpfs file itself before exporting the secret into its own environment. Same-`op` processes are not considered isolated from one another; this improves accidental exposure, not hostile same-user isolation.
 
 Retrieve the current password deliberately with:
 

@@ -52,10 +52,9 @@ services:
     environment:
       NO_COLOR: "1"
       TERM: xterm-256color
-      OPENCODE_CONFIG_DIR: /awoki/.opencode
+      OPENCODE_CONFIG_DIR: /home/op/.config/opencode
       OPENCODE_DISABLE_AUTOUPDATE: "1"
-      OPENCODE_DISABLE_MOUSE: "1"
-      OPENCODE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT: "1"
+      OPENCODE_CLI_CONFIG_CONTENT: '{"mouse":false,"terminal":{"copy":"manual"}}'
       OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: "4096"
       AWOKI_ROOT: /awoki
       AWOKI_MODE: container-opencode

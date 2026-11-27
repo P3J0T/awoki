@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "${AWOKI_OPENCODE_WEB_USERNAME:-opencode}" != opencode ]]; then
+  echo "[awoki] OpenCode V2 requires AWOKI_OPENCODE_WEB_USERNAME=opencode; update .env and recreate the runtime" >&2
+  exit 2
+fi
+
 mkdir -p \
   /var/run/sshd \
   /home/op/.ssh \
@@ -102,10 +107,6 @@ if [[ ! "$web_port" =~ ^[0-9]+$ ]] || (( web_port < 1 || web_port > 65535 )); th
   echo "[awoki] invalid AWOKI_OPENCODE_WEB_PORT: $web_port" >&2
   exit 2
 fi
-if [[ ! "$web_username" =~ ^[A-Za-z0-9._-]+$ ]]; then
-  echo "[awoki] invalid AWOKI_OPENCODE_WEB_USERNAME: use letters, digits, dot, underscore, or dash" >&2
-  exit 2
-fi
 
 web_runtime_password=/run/awoki/opencode-web-password
 if (( web_enabled )); then
@@ -125,15 +126,6 @@ if not value or "\n" in value or "\r" in value:
     raise SystemExit("[awoki] OpenCode Web password must be a non-empty single line")
 PY_WEB_SECRET
 
-  # OpenCode Web currently attempts to invoke xdg-open. Keep that convenience
-  # process-local and harmless in the headless container instead of installing a
-  # desktop/browser stack or globally shadowing xdg-open.
-  install -d -o root -g root -m 0755 /run/awoki/opencode-web-bin
-  cat >/run/awoki/opencode-web-bin/xdg-open <<'EOF_XDG'
-#!/bin/sh
-exit 0
-EOF_XDG
-  chmod 0755 /run/awoki/opencode-web-bin/xdg-open
 fi
 
 # Refresh the allowlisted runtime snapshot used by clean SSH/MCP shells. The
@@ -173,6 +165,7 @@ fi
 if (( ! web_enabled )); then
   exec /usr/sbin/sshd -D -e
 fi
+resolved_opencode="$(/awoki/.harness/bin/opencode-version)"
 
 # Start the Web backend with a clean environment, but do not place the password
 # in runuser/env argv. The op-owned child reads the 0600 tmpfs file itself and
@@ -180,10 +173,10 @@ fi
 # requires the original secret.
 runuser -u op -- env -i \
   HOME=/home/op USER=op LOGNAME=op \
-  PATH=/run/awoki/opencode-web-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   TERM="${TERM:-xterm-256color}" LANG=C.UTF-8 LC_ALL=C.UTF-8 \
   AWOKI_ROOT=/awoki AWOKI_MODE=container-opencode HARNESS_ROOT=/awoki HARNESS_MODE=container-opencode \
-  OPENCODE_CONFIG_DIR=/awoki/.opencode OPENCODE_DISABLE_AUTOUPDATE=1 \
+  OPENCODE_CONFIG_DIR=/home/op/.config/opencode OPENCODE_DISABLE_AUTOUPDATE=1 \
   AWOKI_OPENCODE_WEB_PORT="$web_port" AWOKI_OPENCODE_WEB_USERNAME="$web_username" \
   AWOKI_OPENCODE_WEB_RUNTIME_PASSWORD_FILE="$web_runtime_password" \
   /bin/bash -c '
@@ -206,10 +199,9 @@ runuser -u op -- env -i \
         *) unset "$name" ;;
       esac
     done < "$runtime_env_file"
-    OPENCODE_SERVER_PASSWORD="$(cat "$password_file")"
-    export OPENCODE_SERVER_PASSWORD
-    export OPENCODE_SERVER_USERNAME="$AWOKI_OPENCODE_WEB_USERNAME"
-    exec opencode web --hostname 0.0.0.0 --port "$AWOKI_OPENCODE_WEB_PORT"
+    OPENCODE_PASSWORD="$(cat "$password_file")"
+    export OPENCODE_PASSWORD
+    exec opencode serve --hostname 0.0.0.0 --port "$AWOKI_OPENCODE_WEB_PORT"
   ' &
 web_pid=$!
 
@@ -223,6 +215,7 @@ for _ in $(seq 1 30); do
   if /awoki/.harness/bin/opencode-web-health \
       --url "http://127.0.0.1:${web_port}" \
       --username "$web_username" \
+      --expected-version "$resolved_opencode" \
       --password-file "$web_runtime_password" \
       --timeout 1 >/dev/null 2>&1; then
     web_ready=1

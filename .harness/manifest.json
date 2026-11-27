@@ -236,13 +236,13 @@
     "canonical_journal": "workspace/projects/<project_id>/memory/continuity.jsonl",
     "direction_precedence": "explicit_user_direction_overrides_generated_continuation",
     "durable_continuation": "Repository readiness correctness is project/repo/source-scoped in repository_prepare_* state, not chat-scoped. project_continuation_* is an optional session notification/resume layer that can wait on repository_prepare_status; failure to wake an idle OpenCode conversation does not affect repository preparation correctness.",
-    "durable_work_ledger": "OpenCode todo.updated snapshots are persisted as bounded local session work state under .harness/state using Awoki-owned stable atd_ IDs, including unattached/ad-hoc sessions. For multi-step natural-language work the TODO projection is the small active deliverable/constraint working set; current-session human reference usage is tracked in the same ledger so older project refs stay searchable without recency-based compaction injection. New user turns mark older TODO/reference state needs-review; this operational state is not canonical project knowledge.",
+    "durable_work_ledger": "Successful OpenCode V2 todowrite results are normalized internally as todo.updated snapshots and persisted as bounded local session work state under .harness/state using Awoki-owned stable atd_ IDs, including unattached/ad-hoc sessions. For multi-step natural-language work the TODO projection is the small active deliverable/constraint working set; current-session human reference usage is tracked in the same ledger so older project refs stay searchable without recency-based compaction injection. New user turns mark older TODO/reference state needs-review; this operational state is not canonical project knowledge.",
     "generated_views": [
       "SITUATION.md",
       "HANDOFF.md"
     ],
     "generic_tasks": "project_task_checkpoint/project_task_status/project_task_finalize; Burp task tools are scoped to live Burp workflows only",
-    "opencode_plugin": ".opencode/plugins/awoki-continuity.ts",
+    "opencode_plugin": ".opencode/plugins/awoki-continuity/index.ts",
     "pending": "optional_possible_continuation_compatibility_facet",
     "philosophy": "continuity_first_free_workspace_user_directed",
     "preferred_tools": [
@@ -282,7 +282,7 @@
       "reliability-check",
       "ship-check"
     ],
-    "compaction_injection": ".opencode/plugins/awoki-continuity.ts -> .harness/opencode_events.py",
+    "compaction_injection": ".opencode/plugins/awoki-continuity/index.ts -> .harness/opencode_events.py",
     "corrective_budget": "single durable atomic counter owned by the reliability run and consumed explicitly before a bounded corrective action; checkpoints never consume budget",
     "cross_ledger_verdict": "reliability_aggregate_verdict preserves reliability and acceptance component verdicts before computing an explicit overall verdict",
     "delivery_gate": "ship-check requires explicit authorization for remote actions",
@@ -373,8 +373,8 @@
     "tmux_config": "vendored gpakosz/.tmux main config under /opt/oh-my-tmux with Awoki local override at /home/op/.tmux.conf.local",
     "tmux_integrity": ".harness/vendor/oh-my-tmux/UPSTREAM.md records source, retrieval date, licenses, and SHA-256 hashes; no startup download",
     "tmux_validation": ".harness/bin/tmux-check runs at image build and SSH startup; make opencode-runtime-check repeats tmux and MCP checks",
-    "opencode_web": "enabled by default; one authenticated opencode web backend on container 0.0.0.0 with Docker publishing host 127.0.0.1:${AWOKI_OPENCODE_WEB_PORT:-4096}; mDNS disabled; awoki-opencode attaches SSH TUI to the same backend",
-    "opencode_web_auth": "host .opencode-state/web-auth/password is generated/preserved as 0600, mounted read-only as a directory, copied to /run/awoki/opencode-web-password as op:op 0600, omitted from Compose service env/runtime.env/argv, and passed only via OPENCODE_SERVER_PASSWORD to Web/attach processes"
+    "opencode_web": "enabled by default; one authenticated opencode serve backend on container 0.0.0.0 with Docker publishing host 127.0.0.1:${AWOKI_OPENCODE_WEB_PORT:-4096}; mDNS disabled; awoki-opencode attaches SSH TUI to the same backend",
+    "opencode_web_auth": "host .opencode-state/web-auth/password is generated/preserved as 0600, mounted read-only as a directory, copied to /run/awoki/opencode-web-password as op:op 0600, omitted from Compose service env/runtime.env/argv, and passed only via OPENCODE_PASSWORD to server/client processes; Basic username is fixed to opencode and non-default legacy usernames are rejected"
   },
   "runtime_dependencies": {
     "check": "make dependencies-check",

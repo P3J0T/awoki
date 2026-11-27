@@ -32,9 +32,9 @@ def main() -> int:
     for marker in (
         "ARG OPENCODE_INSTALL_MODE=latest",
         "ARG OPENCODE_SAFE_VERSION=",
-        'latest) opencode_spec="opencode-ai@latest"',
-        'opencode_spec="opencode-ai@${OPENCODE_SAFE_VERSION}"',
-        'npm install --prefix /awoki/.opencode --package-lock=false --save-exact',
+        'latest) opencode_spec="@opencode/cli@latest"',
+        'opencode_spec="@opencode/cli@${OPENCODE_SAFE_VERSION}"',
+        'npm install --prefix /awoki/.opencode --package-lock=false --save-exact "@opencode/plugin@${resolved_opencode}" "@opencode/client@${resolved_opencode}"',
         '/awoki/.harness/bin/opencode-runtime-compat-check --materialize',
         'channel_state="latest_untested"',
         "OPENCODE_DISABLE_AUTOUPDATE=1",
@@ -51,15 +51,16 @@ def main() -> int:
         if marker not in compose_opencode:
             fail(f"docker-compose.opencode.yml missing OpenCode policy marker: {marker}")
 
-    plugin_source = (ROOT / ".opencode" / "plugins" / "awoki-continuity.ts").read_text(encoding="utf-8")
-    if "compatibility is resolved at image build" not in plugin_source.lower():
-        fail("Awoki continuity plugin must document build-resolved compatibility")
+    plugin_source = (ROOT / ".opencode" / "plugins" / "awoki-continuity" / "index.ts").read_text(encoding="utf-8")
+    for marker in ('import { Plugin } from "@opencode/plugin"', "export default Plugin.define", 'id: "awoki.continuity"'):
+        if marker not in plugin_source:
+            fail(f"Awoki continuity plugin missing native V2 definition: {marker}")
     plugin_package = json.loads((ROOT / ".opencode" / "package.json").read_text(encoding="utf-8"))
     plugin_dependencies = plugin_package.get("dependencies") if isinstance(plugin_package.get("dependencies"), dict) else {}
-    if plugin_dependencies.get("@opencode-ai/plugin") != "latest" or plugin_dependencies.get("@opencode-ai/sdk") != "latest":
+    if plugin_dependencies.get("@opencode/plugin") != "latest" or plugin_dependencies.get("@opencode/client") != "latest":
         fail("source .opencode/package.json must follow latest; safe image builds materialize exact resolved versions")
     compat = (ROOT / ".harness" / "bin" / "opencode-runtime-compat-check").read_text(encoding="utf-8")
-    for marker in ("resolved_cli", "@opencode-ai/plugin", "@opencode-ai/sdk", "mode=", "channel_state", "safe OpenCode version mismatch"):
+    for marker in ("resolved_cli", "@opencode/plugin", "@opencode/client", "mode=", "channel_state", "safe OpenCode version mismatch"):
         if marker not in compat:
             fail(f"OpenCode runtime compatibility gate missing marker: {marker}")
 

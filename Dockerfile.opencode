@@ -27,10 +27,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     NO_COLOR=1 \
     TERM=xterm-256color \
     OPENCODE_DISABLE_AUTOUPDATE=1 \
-    OPENCODE_DISABLE_MOUSE=1 \
-    OPENCODE_EXPERIMENTAL_DISABLE_COPY_ON_SELECT=1 \
+    OPENCODE_CLI_CONFIG_CONTENT='{"mouse":false,"terminal":{"copy":"manual"}}' \
     OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX=4096 \
-    OPENCODE_CONFIG_DIR=/awoki/.opencode
+    OPENCODE_CONFIG_DIR=/home/op/.config/opencode
 
 USER root
 WORKDIR /awoki
@@ -112,6 +111,7 @@ RUN apt-get update \
 COPY --from=go_semantics_builder /out/awoki-go-semantics /usr/local/bin/awoki-go-semantics
 COPY --from=node_runtime /usr/local/bin/node /usr/local/bin/node
 COPY --from=node_runtime /usr/local/lib/node_modules /usr/local/lib/node_modules
+COPY --chmod=755 .harness/bin/opencode-version /usr/local/bin/awoki-opencode-version
 
 # npm and npx are symlinks in the official Node image. Copying each path to an
 # explicit file destination dereferences/flattens the symlink, which makes the
@@ -125,16 +125,16 @@ RUN install -d -m 1777 /tmp \
     && npm --version \
     && npx --version \
     && case "$OPENCODE_INSTALL_MODE" in \
-         latest) opencode_spec="opencode-ai@latest" ;; \
+         latest) opencode_spec="@opencode/cli@latest" ;; \
          safe) \
            test -n "$OPENCODE_SAFE_VERSION" || { echo "safe OpenCode mode requires OPENCODE_SAFE_VERSION" >&2; exit 2; }; \
-           printf '%s' "$OPENCODE_SAFE_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.+][A-Za-z0-9.-]+)?$' || { echo "invalid exact OpenCode safe version: $OPENCODE_SAFE_VERSION" >&2; exit 2; }; \
-           opencode_spec="opencode-ai@${OPENCODE_SAFE_VERSION}" ;; \
+           awoki-opencode-version --validate-safe "$OPENCODE_SAFE_VERSION" >/dev/null || exit 2; \
+           opencode_spec="@opencode/cli@${OPENCODE_SAFE_VERSION}" ;; \
          *) echo "invalid OPENCODE_INSTALL_MODE: $OPENCODE_INSTALL_MODE (expected latest|safe)" >&2; exit 2 ;; \
        esac \
     && echo "[awoki] OpenCode resolve token: ${OPENCODE_RESOLVE_TOKEN}" \
     && npm install -g "$opencode_spec" \
-    && resolved_opencode="$(opencode --version)" \
+    && resolved_opencode="$(awoki-opencode-version)" \
     && if [ "$OPENCODE_INSTALL_MODE" = safe ]; then test "$resolved_opencode" = "$OPENCODE_SAFE_VERSION"; channel_state="operator_selected_safe"; else channel_state="latest_untested"; fi \
     && install -d -m 755 /usr/local/share/awoki \
     && printf '{"schema":1,"install_mode":"%s","channel_state":"%s","requested_safe_version":"%s","resolved_cli":"%s"}\n' "$OPENCODE_INSTALL_MODE" "$channel_state" "$OPENCODE_SAFE_VERSION" "$resolved_opencode" > /usr/local/share/awoki/opencode-runtime.json \
@@ -170,8 +170,8 @@ RUN python -m pip install -r /tmp/requirements.txt -c /tmp/requirements.lock \
 COPY . /awoki
 COPY .harness/bin/opencode-ssh-entrypoint /usr/local/bin/opencode-ssh-entrypoint
 RUN set -eux; \
-    resolved_opencode="$(opencode --version)"; \
-    npm install --prefix /awoki/.opencode --package-lock=false --save-exact "@opencode-ai/plugin@${resolved_opencode}" "@opencode-ai/sdk@${resolved_opencode}"; \
+    resolved_opencode="$(awoki-opencode-version)"; \
+    npm install --prefix /awoki/.opencode --package-lock=false --save-exact "@opencode/plugin@${resolved_opencode}" "@opencode/client@${resolved_opencode}"; \
     chmod +x /awoki/.harness/bin/opencode-runtime-compat-check; \
     /awoki/.harness/bin/opencode-runtime-compat-check --materialize; \
     chmod +x /usr/local/bin/opencode-ssh-entrypoint /awoki/.harness/bin/awoki-runtime-snapshot /awoki/.harness/bin/code-parser-check /awoki/.harness/bin/code-search-eval-check /awoki/.harness/bin/opencode-web-health /awoki/.harness/bin/awoki-opencode \

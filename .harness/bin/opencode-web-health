@@ -4,24 +4,39 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import re
+import secrets
 import stat
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Authenticated OpenCode Web health probe")
+    parser = argparse.ArgumentParser(description="Authenticated OpenCode V2 server readiness and auth probe")
     parser.add_argument("--url", required=True)
     parser.add_argument("--username", default="opencode")
     parser.add_argument("--password-file", required=True)
+    parser.add_argument("--expected-version")
     parser.add_argument("--timeout", type=float, default=3.0)
     args = parser.parse_args()
-
+    if args.username != "opencode":
+        print("[awoki] OpenCode V2 requires AWOKI_OPENCODE_WEB_USERNAME=opencode; update .env and recreate", file=sys.stderr)
+        return 2
+    url = urllib.parse.urlsplit(args.url)
+    if url.scheme not in ("http", "https") or not url.hostname or url.username is not None or url.password is not None or url.query or url.fragment:
+        print("[awoki] invalid OpenCode health URL (credentials/query/fragment are forbidden)", file=sys.stderr)
+        return 2
     password_path = Path(args.password_file)
     if not password_path.is_file() or password_path.is_symlink():
-        print(f"[awoki] invalid OpenCode Web password file: {password_path}", file=sys.stderr)
+        print("[awoki] invalid OpenCode Web password file", file=sys.stderr)
         return 2
     password_stat = password_path.stat()
     if stat.S_IMODE(password_stat.st_mode) != 0o600 or password_stat.st_nlink != 1:
@@ -32,19 +47,43 @@ def main() -> int:
         print("[awoki] invalid OpenCode Web password content", file=sys.stderr)
         return 2
 
-    token = base64.b64encode(f"{args.username}:{password}".encode()).decode("ascii")
-    request = urllib.request.Request(
-        args.url.rstrip("/") + "/global/health",
-        headers={"Authorization": f"Basic {token}", "Accept": "application/json"},
-    )
+    # Do not forward local credentials through ambient proxies or redirects.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    endpoint = args.url.rstrip("/") + "/api/info"
+    def request(secret: str | None):
+        headers = {"Accept": "application/json"}
+        if secret is not None:
+            token = base64.b64encode(f"opencode:{secret}".encode()).decode("ascii")
+            headers["Authorization"] = f"Basic {token}"
+        return opener.open(urllib.request.Request(endpoint, headers=headers), timeout=args.timeout)
+
     try:
-        with urllib.request.urlopen(request, timeout=args.timeout) as response:
+        for invalid in (None, password + ".wrong-" + secrets.token_urlsafe(16)):
+            try:
+                with request(invalid):
+                    print("[awoki] OpenCode server did not deny invalid credentials", file=sys.stderr)
+                    return 1
+            except urllib.error.HTTPError as exc:
+                if exc.code != 401:
+                    print("[awoki] OpenCode server did not return the required auth denial", file=sys.stderr)
+                    return 1
+        with request(password) as response:
             payload = json.load(response)
-    except (OSError, urllib.error.URLError, ValueError, json.JSONDecodeError) as exc:
-        print(f"[awoki] OpenCode Web health probe failed: {exc}", file=sys.stderr)
+    except (OSError, urllib.error.URLError, ValueError):
+        # Server-controlled bodies, URLs and exception messages can contain secrets.
+        print("[awoki] OpenCode Web health probe failed", file=sys.stderr)
         return 1
-    if payload.get("healthy") is not True or not isinstance(payload.get("version"), str):
-        print(f"[awoki] OpenCode Web health response is invalid: {payload!r}", file=sys.stderr)
+    valid = (
+        isinstance(payload, dict)
+        and isinstance(payload.get("version"), str)
+        and re.fullmatch(r"2\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:[-+][0-9A-Za-z.+-]+)?", payload["version"]) is not None
+        and type(payload.get("pid")) is int and payload["pid"] >= 0
+        and isinstance(payload.get("urls"), list) and all(isinstance(url, str) for url in payload["urls"])
+        and isinstance(payload.get("paths"), dict) and isinstance(payload["paths"].get("tmp"), str)
+        and ("hostname" not in payload or isinstance(payload["hostname"], str))
+    )
+    if not valid or (args.expected_version is not None and payload["version"] != args.expected_version):
+        print("[awoki] OpenCode V2 server info response is invalid or version mismatched", file=sys.stderr)
         return 1
     print(f"awoki_opencode_web=ok version={payload['version']}")
     return 0

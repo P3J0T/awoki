@@ -16,7 +16,7 @@ Awoki is a Docker-first, continuity-first OpenCode harness for scoped project/gl
 - `/codebase` provides native structural repository search with symbol definitions, branch-aware exact/FTS/vector retrieval, call graphs, and bounded results. Exhaustive local text search is coverage-first: parser support, auth/security vocabulary, and security-named paths do not define the searchable universe; obvious raw-secret/config files are kept out of embeddings/structural indexes but may be accounted for locally with opaque previews.
 - Portable/full runtime backups provide checksum-verified migration with fail-closed restore.
 - Direct PortSwigger Burp MCP remains the live Burp control plane.
-- One authenticated OpenCode Web/server backend runs inside the SSH container by default; browser and SSH TUI share it through `opencode attach`.
+- One authenticated OpenCode Web/server backend runs inside the SSH container by default; browser and SSH TUI share it through `opencode --server`.
 - Awoki source is baked into the image; only explicit runtime trust domains are writable.
 - Neovim is minimal; tmux uses a vendored, integrity-recorded gpakosz/Oh my tmux! configuration with an Awoki-owned local override.
 - There is no built-in credential database or credential MCP surface.
@@ -294,9 +294,14 @@ Awoki currently uses the maintained MCP Python SDK 1.x API and constrains the de
 
 ### OpenCode runtime policy and critical dependencies
 
+This branch targets OpenCode 2.4.1 first; full qualification is still pending.
+See [`OPENCODE_2_PORT.md`](OPENCODE_2_PORT.md) for changed host semantics, test
+scope and blocked native/container gates. A matching tuple is necessary, not
+proof of behavioral parity.
+
 Awoki no longer hard-pins OpenCode to a release baked into the source tree. Fresh
 OpenCode-image builds default to **latest / untested**: the build resolves the current
-`opencode-ai@latest`, then materializes `@opencode-ai/plugin` and `@opencode-ai/sdk` at
+`@opencode/cli@latest`, then materializes `@opencode/plugin` and `@opencode/client` at
 that exact resolved CLI version. A compatibility gate verifies all three versions agree
 and writes the immutable image record to
 `/usr/local/share/awoki/opencode-runtime.json`. OpenCode auto-update remains disabled
@@ -309,7 +314,7 @@ release so a mismatched interface fails during image construction instead of mid
 The default latest build is intentionally a moving dependency policy, not a promise that
 every newly published OpenCode release has already been accepted by Awoki. Use the
 normal validation/recreation path to promote a resolved version through your own tests.
-If a new release regresses agent behavior, use **safe mode** with any exact version you
+If a new release regresses agent behavior, use **safe mode** with an exact 2.x version you
 choose as the last known good:
 
 ```bash
@@ -324,7 +329,7 @@ make install-opencode-ssh OPENCODE_INSTALL_MODE=safe OPENCODE_SAFE_VERSION=<last
 ```
 
 `make opencode-recreate` defaults to latest mode and injects a fresh resolver token so
-Docker cannot silently reuse an old `npm install opencode-ai@latest` layer. Source
+Docker cannot silently reuse an old `npm install @opencode/cli@latest` layer. Source
 `.opencode/package.json` also follows `latest` for development; safe image builds rewrite
 the baked config-directory dependencies to the exact resolved version before runtime.
 The image build and SSH entrypoint both verify the manifest against the actual CLI,

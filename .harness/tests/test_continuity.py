@@ -1971,17 +1971,37 @@ class ContinuityFirstTests(unittest.TestCase):
             )
 
     def test_opencode_plugin_declares_supported_sanitized_event_hooks(self):
-        plugin = (Path(__file__).resolve().parents[2] / ".opencode" / "plugins" / "awoki-continuity.ts").read_text(encoding="utf-8")
-        for hook in ["tool.execute.before", "tool.execute.after", "file.edited", "session.idle", "session.compacted", "experimental.session.compacting"]:
-            self.assertIn(hook, plugin)
-        self.assertNotIn("tool.output", plugin)
-        self.assertNotIn("conversation.text", plugin)
+        directory = Path(__file__).resolve().parents[2] / ".opencode" / "plugins" / "awoki-continuity"
+        engine = (directory / "engine.ts").read_text(encoding="utf-8")
+        entry = (directory / "index.ts").read_text(encoding="utf-8")
+        # Internal engine methods/events are distinct from V2 registrations.
+        for required in ('"beforeTool": async', '"afterTool": async', '"compacting": async',
+                         '"file.edited"', '"session.idle"', '"session.compacted"'):
+            self.assertIn(required, engine)
+        for engine_call in ("engine.beforeTool(", "engine.afterTool(", "engine.compacting("):
+            self.assertIn(engine_call, entry)
+        for native_registration in (
+            'Plugin.define(', 'ctx.tool.hook("execute.before"', 'ctx.tool.hook("execute.after"',
+            'ctx.session.hook("context"', 'ctx.session.hook("compaction"',
+            'ctx.event.subscribe(', 'session.inbox.enqueued', 'session.compaction.ended',
+        ):
+            self.assertIn(native_registration, entry)
+        for source_path in directory.glob("*.ts"):
+            with self.subTest(source=source_path.name):
+                source = source_path.read_text(encoding="utf-8")
+                self.assertNotIn("tool.output", source)
+                self.assertNotIn("conversation.text", source)
 
     def test_opencode_plugin_does_not_append_system_messages(self):
-        plugin = (Path(__file__).resolve().parents[2] / ".opencode" / "plugins" / "awoki-continuity.ts").read_text(encoding="utf-8")
-        self.assertNotIn("experimental.chat.system.transform", plugin)
-        self.assertNotIn("output.system.push", plugin)
-        self.assertNotIn("reliabilitySystemRule", plugin)
+        directory = Path(__file__).resolve().parents[2] / ".opencode" / "plugins" / "awoki-continuity"
+        sources = sorted(directory.glob("*.ts"))
+        self.assertTrue(sources, "the production plugin must exist")
+        for source_path in sources:
+            with self.subTest(source=source_path.name):
+                source = source_path.read_text(encoding="utf-8")
+                self.assertNotIn("experimental.chat.system.transform", source)
+                self.assertNotIn("output.system.push", source)
+                self.assertNotIn("reliabilitySystemRule", source)
 
 
 
