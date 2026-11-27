@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from typing import cast
 import urllib.error
 import urllib.parse
@@ -164,14 +165,35 @@ def container_id(env: dict[str, str], service: str = SERVICE) -> str:
 
 def check_fixture_config(directory: str, password: str) -> None:
     query = "?" + urllib.parse.urlencode({"location[directory]": directory})
-    status, data = api("/api/mcp" + query, password)
-    require(status == 200 and isinstance(data, dict)
-            and isinstance(data.get("location"), dict) and data["location"].get("directory") == directory
-            and isinstance(data.get("data"), list)
-            and len(data["data"]) == 2
-            and {entry.get("name"): entry.get("status") for entry in data["data"] if isinstance(entry, dict)}
-            == {"awoki": {"status": "disabled"}, "burp": {"status": "disabled"}},
-            "fixture_mcp_not_off")
+    deadline = time.monotonic() + 30
+    expected = {"awoki", "burp"}
+    while True:
+        status, response = api("/api/mcp" + query, password)
+        if status != 200 or not isinstance(response, dict):
+            raise Failure("fixture_mcp_shape")
+        location = response.get("location")
+        require(isinstance(location, dict) and location.get("directory") == directory,
+                "fixture_mcp_location")
+        entries = response.get("data")
+        if not isinstance(entries, list):
+            raise Failure("fixture_mcp_shape")
+        if not entries:
+            if time.monotonic() >= deadline:
+                raise Failure("fixture_mcp_empty_timeout")
+            time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+            continue
+        names: set[str] = set()
+        for entry in entries:
+            require(isinstance(entry, dict) and isinstance(entry.get("name"), str)
+                    and isinstance(entry.get("status"), dict)
+                    and isinstance(entry["status"].get("status"), str), "fixture_mcp_shape")
+            name = entry["name"]
+            require(name not in names, "fixture_mcp_shape")
+            names.add(name)
+            require(name in expected, "fixture_mcp_extra")
+            require(entry["status"] == {"status": "disabled"}, "fixture_mcp_active")
+        require(names == expected, "fixture_mcp_missing")
+        return
 
 
 def main() -> int:
