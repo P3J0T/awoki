@@ -21,8 +21,30 @@ SCRIPT = r'''
 import assert from "node:assert/strict";
 const [entry, root, python, mode] = process.argv.slice(2);
 const spawn = Bun.spawn.bind(Bun);
-const receipts = [];
-let detached = false, reads = 0;
+const receipts = [], milestones = [];
+let detached = false, reads = 0, statuses = 0, fixtureError;
+let finishStatus, finishWake, finishPostWakeStatus, finishIdentityFailure;
+const terminalStatus = new Promise(resolve=>{finishStatus=resolve});
+const wake = new Promise(resolve=>{finishWake=resolve});
+const postWakeStatus = new Promise(resolve=>{finishPostWakeStatus=resolve});
+// Resolve with the assertion rather than rejecting here: the adapter may swallow
+// its own rejection, and an unhandled rejection would obscure the wrong ID.
+const identityFailure = new Promise(resolve=>{finishIdentityFailure=resolve});
+const observe = async promise => {
+  const error = await Promise.race([promise.then(()=>null),identityFailure]);
+  if(error) throw error;
+};
+// No public completion promise covers the plugin's detached timer; this is a
+// finite observation window, not proof that no later host call can occur.
+const observationMs = 500;
+const withDeadline = async (promise, label) => {
+  let timer;
+  try {
+    return await Promise.race([promise,new Promise((_,reject)=>{
+      timer=setTimeout(()=>reject(new Error(`never reached ${label}: ${JSON.stringify(milestones)}`)),6000);
+    })]);
+  } finally {clearTimeout(timer)}
+};
 const detach = () => {
   if (detached || mode === "attached" || mode === "explicit_unattached") return;
   const result = Bun.spawnSync([python, "-c", "import json,os; from pathlib import Path; import project_workspace as p; print(json.dumps(p.project_pause(Path(os.environ['AWOKI_ROOT']), session_id='ses_scope')))"],
@@ -35,15 +57,31 @@ Bun.spawn = (args, options) => {
   const proc = spawn(args, {...options,env:{...options.env,AWOKI_ROOT:root}});
   const command = args[2];
   const output = new Response(proc.stdout).text();
-  const completed = Promise.all([output,proc.exited]).then(([text,exit])=>{
+  const completed = Promise.all([output,proc.exited]).then(async ([text,exit])=>{
     assert.equal(exit,0,text);
     const receipt=JSON.parse(text); receipts.push({command,receipt});
+    if(command === "continuation-claim") milestones.push("claim_due");
+    if(command === "continuation-status" && receipt.continuation?.status === "claimed") {
+      statuses++;
+      if(statuses <= 2) milestones.push(statuses === 1 ? "intermediate_claimed" : "final_claimed_pending");
+      if(statuses === 2) {
+        await new Promise(resolve=>setTimeout(resolve,400));
+        milestones.push("final_claimed_released");
+      }
+    }
     if(command === "continuation-claim" && mode === "detach_after_claim") {
       assert.equal(receipt.status,"due"); detach();
     }
     return {text,exit};
   });
-  return {stdout:new ReadableStream({async start(c){c.enqueue(new TextEncoder().encode((await completed).text));c.close()}}),
+  return {stdout:new ReadableStream({async start(c){c.enqueue(new TextEncoder().encode((await completed).text));c.close();
+    if(command === "continuation-status" && statuses === (mode === "detach_after_claim" ? 1 : 2)) {
+      milestones.push("terminal_status_delivered"); finishStatus();
+    }
+    if(command === "continuation-status" && statuses === 3) {
+      milestones.push("post_wake_status_delivered"); finishPostWakeStatus();
+    }
+  }}),
     stderr:proc.stderr, exited:completed.then(row=>row.exit),kill:signal=>proc.kill(signal)};
 };
 let close;
@@ -54,15 +92,21 @@ const stop=await plugin.setup({location:{directory:"/not-state"},options:{},
   session:{hook:async()=>{},get:async({sessionID})=>{
     reads++; if(reads===2 && mode==="detach_final_idle") detach();
     return {id:sessionID,time:{busy:1,idle:2}};
-  },synthetic:async input=>{prompts.push(input);return {id:"msg_wake",sessionID:input.sessionID,type:"synthetic"}}},
+  },synthetic:async input=>{try {assert.equal(input.sessionID,"ses_scope","synthetic must target the fixture session");}
+    catch(error) {fixtureError=error;finishIdentityFailure(error);finishWake();throw error;}
+    prompts.push(input);milestones.push("synthetic_issued");finishWake();return {id:"msg_wake",sessionID:input.sessionID,type:"synthetic"}}},
   tool:{hook:async()=>{}},event:{subscribe({signal}){signal.addEventListener("abort",()=>close?.({done:true}));return stream}}});
 try {
-  for(let i=0;i<600;i++) {
-    if(prompts.length || receipts.some(row=>row.command==="continuation-status" && row.receipt.continuation?.status==="claimed")) {
-      await new Promise(r=>setTimeout(r,150)); break;
-    }
-    await new Promise(r=>setTimeout(r,10));
+  if(mode.startsWith("detach_")) {
+    await observe(withDeadline(terminalStatus,"canonical terminal status"));
+  } else {
+    await observe(withDeadline(Promise.all([terminalStatus,wake,postWakeStatus]),"canonical synthetic admission and post-wake status"));
   }
+  // Delivery (and, for eligible scope, first wake) starts a bounded observation;
+  // this does not assert that the engine consumed the final bridge response.
+  await observe(new Promise(resolve=>setTimeout(resolve,observationMs)));
+  milestones.push("observation_window_elapsed");
+  if(fixtureError) throw fixtureError; // The adapter can swallow a rejected host call.
   const claim=receipts.find(row=>row.command==="continuation-claim")?.receipt;
   assert.equal(claim?.status,"due","real canonical claim must have been acquired");
   if(mode.startsWith("detach_")) {
@@ -75,9 +119,22 @@ try {
     assert.equal(actual.claim.status,"scope_conflict");
     for(const key of ["generation","continuation_id","claimed_at","lease_until"])
       assert.equal(actual.status.continuation[key],claim.continuation[key],`detach must retain ${key}`);
-    assert.equal(prompts.length,0,"canonical attached-origin detach must forbid pre-issue synthetic admission despite passive flag=false");
-  } else assert.equal(prompts.length,1,"real permitted canonical scope should still wake once");
-  console.log(JSON.stringify({mode,prompts:prompts.length,receipts}));
+    assert.equal(statuses,mode === "detach_after_claim" ? 1 : 2,"wait for the actual terminal canonical status");
+    assert.equal(reads,mode === "detach_after_claim" ? 1 : 2,"both final-idle paths must settle at their real host seam");
+    assert.deepEqual(milestones,mode === "detach_after_claim"
+      ? ["claim_due","intermediate_claimed","terminal_status_delivered","observation_window_elapsed"]
+      : ["claim_due","intermediate_claimed","final_claimed_pending","final_claimed_released",
+         "terminal_status_delivered","observation_window_elapsed"]);
+    assert.equal(prompts.length,0,"no synthetic call observed during the bounded detached window despite passive flag=false");
+  } else {
+    assert.equal(prompts.length,1,"real permitted canonical scope should wake exactly once within the bounded window");
+    assert.equal(statuses,3,"both pre-wake canonical checks and the post-wake sync must finish");
+    assert.deepEqual(milestones,["claim_due","intermediate_claimed","final_claimed_pending",
+      "final_claimed_released","terminal_status_delivered","synthetic_issued",
+      "post_wake_status_delivered","observation_window_elapsed"],
+      "exactly one synthetic admission follows the held final canonical status");
+  }
+  console.log(JSON.stringify({mode,prompts:prompts.length,milestones,receipts}));
 } finally {stop()}
 '''
 
@@ -107,7 +164,8 @@ class ContinuationContractTests(unittest.TestCase):
                                      td, sys.executable, mode], env=env, cwd=td, capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             observed = json.loads(result.stdout)
-            print("real-continuation-contract=" + json.dumps(observed, sort_keys=True))
+            print("real-continuation-contract=" + json.dumps({key: observed[key] for key in
+                ("mode", "prompts", "milestones")}, sort_keys=True))
 
     def test_real_detach_after_claim_forbids_submission(self):
         self.exercise("detach_after_claim")
