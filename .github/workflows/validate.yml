@@ -70,6 +70,16 @@ jobs:
           printf 'AWOKI_PLUGIN_NODE_MODULES=%s\n' "$sdk_dir/node_modules" >> "$GITHUB_ENV"
           printf 'AWOKI_TEST_OPENCODE_BIN=%s\n' "$sdk_dir/node_modules/.bin/opencode" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/awoki-test-home" "$RUNNER_TEMP/awoki-native-evidence"
+      - name: Ensure regression search prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v rg >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y ripgrep
+          fi
+          rg --version
+          git --version
       - name: Validate source and run regression suite
         shell: bash
         run: |
